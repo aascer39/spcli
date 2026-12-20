@@ -1,6 +1,7 @@
 package scoop
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -8,7 +9,7 @@ import (
 	"testing"
 )
 
-func writeManifest(t *testing.T, path, version, desc string) {
+func writeManifest(t testing.TB, path, version, desc string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
@@ -130,5 +131,84 @@ func TestFindAppPrefersPersonal(t *testing.T) {
 	if !ok || bucket != "aascer" {
 		// aascer sorts before main alphabetically, so it is still found first
 		t.Logf("fallback search picked %q", bucket)
+	}
+}
+
+func TestSearchSkipsCorruptFilesAndKeepsNamePriority(t *testing.T) {
+	root := t.TempDir()
+	writeManifest(t, filepath.Join(root, "buckets", "main", "bucket", "target.json"), "1.0", "target app")
+	writeManifest(t, filepath.Join(root, "buckets", "main", "bucket", "other.json"), "1.0", "contains target in description")
+	writeFile(t, filepath.Join(root, "buckets", "main", "bucket", "broken.json"), `{not json`)
+
+	s := &Scoop{Root: root}
+	results := s.Search("target", "")
+	if len(results) != 1 || results[0].Name != "target" {
+		t.Fatalf("results = %+v, want only target", results)
+	}
+}
+
+func TestSearchDescriptionFallbackSkipsCorruptFiles(t *testing.T) {
+	root := t.TempDir()
+	writeManifest(t, filepath.Join(root, "buckets", "main", "bucket", "foo.json"), "1.0", "a needle in the description")
+	writeFile(t, filepath.Join(root, "buckets", "main", "bucket", "broken.json"), `{not json`)
+	writeManifest(t, filepath.Join(root, "buckets", "main", "bucket", "bar.json"), "1.0", "unrelated")
+
+	s := &Scoop{Root: root}
+	results := s.Search("needle", "")
+	if len(results) != 1 || results[0].Name != "foo" {
+		t.Fatalf("results = %+v, want only foo", results)
+	}
+}
+
+func TestSearchDescriptionLimitAndBucketFilter(t *testing.T) {
+	root := t.TempDir()
+	for i := range 60 {
+		name := fmt.Sprintf("app%02d", i)
+		writeManifest(t, filepath.Join(root, "buckets", "main", "bucket", name+".json"), "1.0", "shared keyword")
+	}
+	writeManifest(t, filepath.Join(root, "buckets", "extras", "bucket", "extra.json"), "1.0", "shared keyword")
+
+	s := &Scoop{Root: root}
+	results := s.Search("shared", "main")
+	if len(results) != 50 {
+		t.Fatalf("description results = %d, want 50", len(results))
+	}
+	for _, r := range results {
+		if r.Bucket != "main" {
+			t.Errorf("bucket filter leaked %+v", r)
+		}
+	}
+	all := s.Search("shared", "")
+	if len(all) != 50 {
+		t.Fatalf("all-bucket description results = %d, want 50", len(all))
+	}
+}
+
+func TestSearchBOMNameMatch(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "buckets", "main", "bucket", "bomapp.json"),
+		"\xef\xbb\xbf{\"version\":\"1.0\",\"description\":\"bom\"}")
+	s := &Scoop{Root: root}
+	results := s.Search("bomapp", "")
+	if len(results) != 1 || results[0].Name != "bomapp" {
+		t.Fatalf("results = %+v", results)
+	}
+}
+
+func BenchmarkSearchNameMatch(b *testing.B) {
+	root := b.TempDir()
+	dir := filepath.Join(root, "buckets", "main", "bucket")
+	for i := range 1000 {
+		name := fmt.Sprintf("tool-%04d", i)
+		writeManifest(b, filepath.Join(dir, name+".json"), "1.0", "benchmark fixture description")
+	}
+	writeManifest(b, filepath.Join(dir, "target-app.json"), "1.0", "benchmark fixture description")
+	s := &Scoop{Root: root}
+	b.ResetTimer()
+	for b.Loop() {
+		results := s.Search("target-app", "")
+		if len(results) != 1 {
+			b.Fatalf("results = %d, want 1", len(results))
+		}
 	}
 }

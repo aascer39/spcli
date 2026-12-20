@@ -1,6 +1,7 @@
 package scoop
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"os"
@@ -21,6 +22,10 @@ import (
 type Scoop struct {
 	Root   string
 	Runner *execx.Runner
+}
+
+func stripBOM(data []byte) []byte {
+	return bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
 }
 
 // DetectRoot finds the Scoop root without spawning a process when possible:
@@ -52,6 +57,40 @@ func DetectRoot(r *execx.Runner, configured string) string {
 	}
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, "scoop")
+}
+
+// DetectRootLocal resolves the Scoop root for native local queries without
+// spawning a process: explicit config first, then $SCOOP, then the configured
+// ROOT_PATH key in Scoop's config.json, then the shim location on PATH, then
+// ~/scoop.
+func DetectRootLocal(configured string) string {
+	if strings.TrimSpace(configured) != "" {
+		return filepath.Clean(configured)
+	}
+	if p := strings.TrimSpace(os.Getenv("SCOOP")); p != "" {
+		return filepath.Clean(p)
+	}
+	if p := configString(readScoopConfig(), "root_path"); p != "" {
+		return filepath.Clean(p)
+	}
+	if root, ok := rootFromShim(); ok {
+		return root
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		candidate := filepath.Join(home, "scoop")
+		if isScoopRoot(candidate) {
+			return candidate
+		}
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, "scoop")
+}
+
+func (s *Scoop) effectiveRoot() string {
+	if strings.TrimSpace(s.Root) != "" {
+		return filepath.Clean(s.Root)
+	}
+	return DetectRootLocal("")
 }
 
 func rootFromShim() (string, bool) {
@@ -171,6 +210,23 @@ func (s *Scoop) ScoopProxy() string {
 	return normalizeProxyURL(out)
 }
 
+// ScoopProxyLocal resolves Scoop's proxy for native queries: the portable
+// <root>/config.json takes precedence over the XDG config, then the runner's
+// already-resolved proxy, without spawning `scoop`.
+func (s *Scoop) ScoopProxyLocal() string {
+	return proxyFromConfig(readScoopConfigForRoot(s.effectiveRoot()), s.Runner)
+}
+
+func proxyFromConfig(cfg map[string]any, runner *execx.Runner) string {
+	if p := configString(cfg, "proxy"); p != "" {
+		return normalizeProxyURL(p)
+	}
+	if runner != nil {
+		return normalizeProxyURL(runner.Proxy)
+	}
+	return ""
+}
+
 func scoopProxyFromConfig() string {
 	return configString(readScoopConfig(), "proxy")
 }
@@ -190,22 +246,60 @@ func readScoopConfig() map[string]any {
 	if err != nil {
 		return nil
 	}
+	return parseScoopConfig(data)
+}
+
+// readScoopConfigForRoot prefers the portable <root>/config.json for native
+// queries and falls back to the XDG config.
+func readScoopConfigForRoot(root string) map[string]any {
+	if strings.TrimSpace(root) != "" {
+		if data, err := os.ReadFile(filepath.Join(root, "config.json")); err == nil {
+			if cfg := parseScoopConfig(data); cfg != nil {
+				return cfg
+			}
+		}
+	}
+	return readScoopConfig()
+}
+
+func parseScoopConfig(data []byte) map[string]any {
 	var cfg map[string]any
-	if err := json.Unmarshal(data, &cfg); err != nil {
+	if err := json.Unmarshal(stripBOM(data), &cfg); err != nil {
 		return nil
 	}
 	return cfg
 }
 
+func configValue(cfg map[string]any, key string) (any, bool) {
+	if cfg == nil {
+		return nil, false
+	}
+	if v, ok := cfg[key]; ok {
+		return v, true
+	}
+	for k, v := range cfg {
+		if strings.EqualFold(k, key) {
+			return v, true
+		}
+	}
+	return nil, false
+}
+
 func configString(cfg map[string]any, key string) string {
-	if v, ok := cfg[key].(string); ok {
-		return strings.TrimSpace(v)
+	if v, ok := configValue(cfg, key); ok {
+		if s, ok := v.(string); ok {
+			return strings.TrimSpace(s)
+		}
 	}
 	return ""
 }
 
 func configBool(cfg map[string]any, key string) bool {
-	switch v := cfg[key].(type) {
+	v, ok := configValue(cfg, key)
+	if !ok {
+		return false
+	}
+	switch v := v.(type) {
 	case bool:
 		return v
 	case string:
@@ -276,6 +370,8 @@ func (s *Scoop) FindApp(app, personal string, preferPersonal bool) (bucket, path
 // Search returns manifests matching keyword.
 // Name matches take priority; description matches are only returned when no
 // name matches exist. bucket == "" searches all buckets.
+// Manifests are filtered by filename before parsing, so a name query only
+// parses candidate manifests; descriptions are scanned only as a fallback.
 // Manifests are read concurrently by a small worker pool.
 func (s *Scoop) Search(keyword, bucket string) []manifest.Meta {
 	kw := strings.ToLower(strings.TrimSpace(keyword))
@@ -284,66 +380,28 @@ func (s *Scoop) Search(keyword, bucket string) []manifest.Meta {
 		buckets = []string{bucket}
 	}
 
-	type task struct {
-		bucket string
-		name   string
-		path   string
-	}
-	var tasks []task
+	var tasks []searchTask
 	for _, b := range buckets {
 		dir := s.ManifestsDir(b)
 		for _, name := range s.ManifestNames(b) {
-			tasks = append(tasks, task{bucket: b, name: name, path: filepath.Join(dir, name+".json")})
+			tasks = append(tasks, searchTask{bucket: b, name: name, path: filepath.Join(dir, name+".json")})
 		}
 	}
 	if len(tasks) == 0 {
 		return nil
 	}
 
-	const (
-		kindNone = iota
-		kindName
-		kindDesc
-	)
-	hits := make([]searchHit, len(tasks))
-
-	workers := min(runtime.NumCPU(), 8)
-	var next atomic.Int64
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Go(func() {
-			for {
-				i := int(next.Add(1) - 1)
-				if i >= len(tasks) {
-					return
-				}
-				t := tasks[i]
-				meta, err := manifest.ReadMeta(t.path)
-				if err != nil {
-					continue
-				}
-				meta.Name, meta.Bucket = t.name, t.bucket
-				lowerName := strings.ToLower(t.name)
-				switch {
-				case kw == "" || strings.Contains(lowerName, kw):
-					hits[i] = searchHit{meta: meta, kind: kindName, seq: i}
-				case strings.Contains(strings.ToLower(meta.Description), kw):
-					hits[i] = searchHit{meta: meta, kind: kindDesc, seq: i}
-				default:
-					hits[i] = searchHit{kind: kindNone, seq: i}
-				}
-			}
-		})
+	var nameIdx []int
+	for i, t := range tasks {
+		if kw == "" || strings.Contains(strings.ToLower(t.name), kw) {
+			nameIdx = append(nameIdx, i)
+		}
 	}
-	wg.Wait()
-
-	var nameMatches, descMatches []searchHit
-	for _, h := range hits {
-		switch h.kind {
-		case kindName:
-			nameMatches = append(nameMatches, h)
-		case kindDesc:
-			descMatches = append(descMatches, h)
+	parsed := parseSearchTasks(tasks, nameIdx)
+	nameMatches := make([]searchHit, 0, len(parsed))
+	for _, p := range parsed {
+		if p.ok {
+			nameMatches = append(nameMatches, searchHit{meta: p.meta, kind: kindName, seq: p.seq})
 		}
 	}
 	if len(nameMatches) > 0 {
@@ -355,10 +413,78 @@ func (s *Scoop) Search(keyword, bucket string) []manifest.Meta {
 		})
 		return extractMetas(nameMatches)
 	}
+	if kw == "" {
+		return nil
+	}
+
+	// No valid name match (or all name candidates were corrupt): scan the
+	// descriptions of the remaining manifests.
+	var descIdx []int
+	for i, t := range tasks {
+		if !strings.Contains(strings.ToLower(t.name), kw) {
+			descIdx = append(descIdx, i)
+		}
+	}
+	parsed = parseSearchTasks(tasks, descIdx)
+	var descMatches []searchHit
+	for _, p := range parsed {
+		if p.ok && strings.Contains(strings.ToLower(p.meta.Description), kw) {
+			descMatches = append(descMatches, searchHit{meta: p.meta, kind: kindDesc, seq: p.seq})
+		}
+	}
 	if len(descMatches) > 50 {
 		descMatches = descMatches[:50]
 	}
 	return extractMetas(descMatches)
+}
+
+const (
+	kindNone = iota
+	kindName
+	kindDesc
+)
+
+type searchTask struct {
+	bucket string
+	name   string
+	path   string
+}
+
+type parsedSearchTask struct {
+	meta manifest.Meta
+	seq  int
+	ok   bool
+}
+
+func parseSearchTasks(tasks []searchTask, idxs []int) []parsedSearchTask {
+	if len(idxs) == 0 {
+		return nil
+	}
+	out := make([]parsedSearchTask, len(idxs))
+	workers := min(runtime.NumCPU(), 8)
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for {
+				j := int(next.Add(1) - 1)
+				if j >= len(idxs) {
+					return
+				}
+				i := idxs[j]
+				t := tasks[i]
+				meta, err := manifest.ReadMeta(t.path)
+				if err != nil {
+					out[j] = parsedSearchTask{seq: i}
+					continue
+				}
+				meta.Name, meta.Bucket = t.name, t.bucket
+				out[j] = parsedSearchTask{meta: meta, seq: i, ok: true}
+			}
+		})
+	}
+	wg.Wait()
+	return out
 }
 
 type searchHit struct {

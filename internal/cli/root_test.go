@@ -1,0 +1,49 @@
+package cli
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func exitCodeOf(err error) int {
+	var ee *exitErr
+	if errors.As(err, &ee) {
+		return ee.code
+	}
+	return -1
+}
+
+func TestTooManyArgsReturnsExitCode2(t *testing.T) {
+	root := newRootCmd()
+	src, _, err := root.Find([]string{"source"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if src == nil || src.Name() != "source" {
+		t.Fatalf("source command not found: %v", src)
+	}
+	err = src.Args(src, []string{"a", "b", "c"})
+	if code := exitCodeOf(err); code != 2 {
+		t.Errorf("too many args: exit code = %d (err=%v), want 2", code, err)
+	}
+}
+
+func TestUnknownFlagReturnsExitCode2(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "config.toml")
+	rootPath := strings.ReplaceAll(dir, `\`, `\\`)
+	content := "[scoop]\nroot = \"" + rootPath + "\"\n[network]\nproxy = \"none\"\n"
+	if err := os.WriteFile(cfg, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	root := newRootCmd()
+	root.SetArgs([]string{"--config", cfg, "source", "--bogus"})
+	err := root.Execute()
+	if code := exitCodeOf(err); code != 2 {
+		t.Errorf("unknown flag: exit code = %d (err=%v), want 2", code, err)
+	}
+}

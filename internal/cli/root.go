@@ -62,7 +62,30 @@ func Execute() int {
 		return ee.code
 	}
 	fmt.Fprintln(os.Stderr, "错误:", err)
+	if strings.HasPrefix(err.Error(), "unknown command ") {
+		return 2
+	}
 	return 1
+}
+
+// wrapUsageErrors maps cobra's positional-argument and flag parsing errors to
+// the documented usage error exit code (2) instead of falling through to 1.
+func wrapUsageErrors(cmd *cobra.Command) {
+	if cmd.Args != nil {
+		validate := cmd.Args
+		cmd.Args = func(c *cobra.Command, args []string) error {
+			if err := validate(c, args); err != nil {
+				return fail(2, err)
+			}
+			return nil
+		}
+	}
+	cmd.SetFlagErrorFunc(func(c *cobra.Command, err error) error {
+		return fail(2, err)
+	})
+	for _, sub := range cmd.Commands() {
+		wrapUsageErrors(sub)
+	}
 }
 
 func newRootCmd() *cobra.Command {
@@ -113,6 +136,7 @@ func newRootCmd() *cobra.Command {
 		newManifestCmd(),
 		newSourceCmd(),
 	)
+	wrapUsageErrors(root)
 	return root
 }
 

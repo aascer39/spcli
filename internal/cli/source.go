@@ -196,24 +196,33 @@ func switchSourceApp(app, bucket string, dryRun, runUpdate bool) error {
 		fmt.Printf("%s %s 已经来自 %s，无需切换\n", ui.Cyan(st.color, "i"), app, bucket)
 	}
 	if runUpdate && changed {
-		if err := st.runner.Stream("scoop", "update", app); err != nil {
+		if err := runScoopUpdate(app); err != nil {
 			return fail(execx.ExitCode(err), fmt.Errorf("scoop update %s 失败", app))
 		}
 	}
 	return nil
 }
 
+// runScoopUpdate runs `scoop update <apps>`. In JSON mode the command's
+// output is sent to stderr so that stdout stays a single valid JSON document.
+func runScoopUpdate(apps ...string) error {
+	args := append([]string{"update"}, apps...)
+	if !st.jsonOut {
+		return st.runner.Stream("scoop", args...)
+	}
+	oldOut, oldErr := st.runner.Stdout, st.runner.Stderr
+	st.runner.Stdout, st.runner.Stderr = os.Stderr, os.Stderr
+	defer func() {
+		st.runner.Stdout, st.runner.Stderr = oldOut, oldErr
+	}()
+	return st.runner.Stream("scoop", args...)
+}
+
 func runSourceAll(bucket string, dryRun, runUpdate, yes bool) error {
 	if !st.sc.HasBucket(bucket) {
 		return fail(2, fmt.Errorf("bucket %s 不存在（已安装: %s）", bucket, strings.Join(st.sc.Buckets(), ", ")))
 	}
-	type plan struct {
-		App     string `json:"app"`
-		From    string `json:"from"`
-		To      string `json:"to"`
-		Changed bool   `json:"changed"`
-	}
-	var plans []plan
+	var plans []sourceAllPlan
 	var skipped []string
 	for _, app := range st.sc.InstalledApps() {
 		info, err := st.sc.ReadInstallInfo(app)
@@ -228,10 +237,20 @@ func runSourceAll(bucket string, dryRun, runUpdate, yes bool) error {
 		if info.Bucket == bucket && info.URL == "" {
 			continue
 		}
-		plans = append(plans, plan{App: app, From: info.Source(), To: bucket, Changed: true})
+		plans = append(plans, sourceAllPlan{App: app, From: info.Source(), To: bucket, Changed: true})
 	}
 	if st.jsonOut {
-		return ui.JSON(os.Stdout, map[string]any{"bucket": bucket, "plans": plans, "skipped": skipped})
+		if dryRun {
+			return ui.JSON(os.Stdout, map[string]any{
+				"bucket": bucket, "dry_run": true, "plans": plans, "skipped": skipped,
+			})
+		}
+		if len(plans) > 0 && !yes && !ui.Confirm(fmt.Sprintf("确认把以上 %d 个软件的上游切换到 %s？", len(plans), bucket)) {
+			return ui.JSON(os.Stdout, map[string]any{
+				"bucket": bucket, "cancelled": true, "plans": plans, "skipped": skipped,
+			})
+		}
+		return applySourceAll(bucket, plans, skipped, runUpdate)
 	}
 	if len(plans) == 0 {
 		fmt.Printf("没有需要切换到 %s 的已安装软件\n", bucket)
@@ -260,19 +279,52 @@ func runSourceAll(bucket string, dryRun, runUpdate, yes bool) error {
 		fmt.Println("已取消")
 		return nil
 	}
+	return applySourceAll(bucket, plans, skipped, runUpdate)
+}
+
+type sourceAllPlan struct {
+	App     string `json:"app"`
+	From    string `json:"from"`
+	To      string `json:"to"`
+	Changed bool   `json:"changed"`
+}
+
+func applySourceAll(bucket string, plans []sourceAllPlan, skipped []string, runUpdate bool) error {
 	var updated []string
+	var failed []string
 	for _, p := range plans {
 		if _, _, err := st.sc.SetInstallBucket(p.App, bucket); err != nil {
-			fmt.Fprintf(os.Stderr, "%s 切换 %s 失败: %v\n", ui.Yellow(st.color, "!"), p.App, err)
+			failed = append(failed, p.App)
+			if !st.jsonOut {
+				fmt.Fprintf(os.Stderr, "%s 切换 %s 失败: %v\n", ui.Yellow(st.color, "!"), p.App, err)
+			}
 			continue
 		}
 		updated = append(updated, p.App)
-		fmt.Printf("%s %s -> %s\n", ui.Green(st.color, "✓"), p.App, bucket)
+		if !st.jsonOut {
+			fmt.Printf("%s %s -> %s\n", ui.Green(st.color, "✓"), p.App, bucket)
+		}
+	}
+	if st.jsonOut {
+		if updated == nil {
+			updated = []string{}
+		}
+		if failed == nil {
+			failed = []string{}
+		}
+		if err := ui.JSON(os.Stdout, map[string]any{
+			"bucket": bucket, "applied": updated, "failed": failed, "plans": plans, "skipped": skipped,
+		}); err != nil {
+			return err
+		}
 	}
 	if runUpdate && len(updated) > 0 {
-		if err := st.runner.Stream("scoop", append([]string{"update"}, updated...)...); err != nil {
+		if err := runScoopUpdate(updated...); err != nil {
 			return fail(execx.ExitCode(err), fmt.Errorf("scoop update 失败"))
 		}
+	}
+	if len(failed) > 0 {
+		return fail(5, fmt.Errorf("以下软件切换失败: %s", strings.Join(failed, ", ")))
 	}
 	return nil
 }

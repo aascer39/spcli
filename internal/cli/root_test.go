@@ -31,6 +31,21 @@ func TestTooManyArgsReturnsExitCode2(t *testing.T) {
 	}
 }
 
+func TestUninstallRequiresApp(t *testing.T) {
+	root := newRootCmd()
+	cmd, _, err := root.Find([]string{"uninstall"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cmd == nil || cmd.Name() != "uninstall" {
+		t.Fatalf("uninstall command not found: %v", cmd)
+	}
+	err = cmd.Args(cmd, nil)
+	if code := exitCodeOf(err); code != 2 {
+		t.Errorf("no args: exit code = %d (err=%v), want 2", code, err)
+	}
+}
+
 func TestUnknownFlagReturnsExitCode2(t *testing.T) {
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "config.toml")

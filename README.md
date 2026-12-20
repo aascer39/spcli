@@ -7,7 +7,9 @@
 ## 功能
 
 - `help` / `version`：查看用途、子命令与版本
+- `alias install`：把 `sp` 别名写入 PowerShell 5.1 / 7 profile（Scoop 安装时自动执行）
 - `install`：一键安装软件（优先个人 bucket，支持 `bucket/app`、本地清单路径、URL）
+- `uninstall`（别名 `remove` / `rm`）：卸载软件（封装 `scoop uninstall`，支持 `-g`、`--purge`、`--yes`）
 - `search` / `list` / `status` / `update`：搜索、已安装列表、过期检查与更新
 - `clean`：清理 Scoop 下载缓存与旧版本目录，支持 `--dry-run` 预览
 - `manifest`：校验清单、运行 `checkver -Update` 补全版本与哈希、同步 README 软件表、提交并推送到个人 bucket 仓库；`manifest add --github owner/repo` 可从 GitHub 最新 Release 自动生成清单；`manifest add <bucket>/<app>` 从上游 bucket 拉取清单并记录上游来源，`manifest sync` 检查并同步上游修改
@@ -30,6 +32,7 @@ scoop install aascer/scoop-sp
 ```pwsh
 scoop-sp version
 scoop-sp doctor
+sp version          # 清单的 post_install 会自动写入 PowerShell 别名，新开窗口生效
 ```
 
 发布包由 GitHub Actions 在推送 `v*` 标签时构建，产物包括
@@ -95,8 +98,10 @@ scoop-sp config get bucket.branch
 scoop-sp
 ├── help [command]
 ├── version
+├── alias install
 ├── doctor
 ├── install <app|bucket/app|manifest.json|url>...  [-g] [--no-update] [--verify]
+├── uninstall <app>...  [-g] [--purge] [--yes]
 ├── search <keyword> [--bucket <name>] [--json]
 ├── list [--outdated]
 ├── status
@@ -128,6 +133,8 @@ scoop-sp doctor
 scoop-sp install nu
 scoop-sp install aascer/uv --verify
 scoop-sp install .\bucket\trzsz.json
+scoop-sp uninstall nu
+scoop-sp uninstall nu --purge --yes
 scoop-sp search nu
 scoop-sp status
 scoop-sp clean all --dry-run

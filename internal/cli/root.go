@@ -105,6 +105,7 @@ func newRootCmd() *cobra.Command {
 常用示例：
   scoop-sp doctor                      检查运行环境
   scoop-sp install nu                  一键安装软件
+  scoop-sp uninstall nu                卸载软件
   scoop-sp status                      查看可更新的软件
   scoop-sp clean all --dry-run         预览清理计划
   scoop-sp manifest add .\mytool.json  添加清单到个人仓库
@@ -126,10 +127,12 @@ func newRootCmd() *cobra.Command {
 
 	root.AddCommand(
 		newVersionCmd(),
+		newAliasCmd(),
 		newDoctorCmd(),
 		newConfigCmd(),
 		newBucketCmd(),
 		newInstallCmd(),
+		newUninstallCmd(),
 		newSearchCmd(),
 		newListCmd(),
 		newStatusCmd(),

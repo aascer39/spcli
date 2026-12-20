@@ -129,6 +129,12 @@ func (s *Scoop) ScoopProxy() string {
 
 // SchemaPath returns the Scoop manifest schema bundled with the local Scoop checkout.
 func (s *Scoop) SchemaPath() string {
+	if home := strings.TrimSpace(os.Getenv("SCOOP_HOME")); home != "" {
+		p := filepath.Join(home, "schema.json")
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return p
+		}
+	}
 	out, err := s.Runner.Run("scoop", "prefix", "scoop")
 	if err != nil || out == "" {
 		return ""

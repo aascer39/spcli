@@ -16,7 +16,7 @@ import (
 )
 
 // Version is overridden at build time via -ldflags "-X ...cli.Version=...".
-var Version = "0.1.1"
+var Version = "0.2.0"
 
 type exitErr struct {
 	code int
@@ -109,6 +109,8 @@ func newRootCmd() *cobra.Command {
   spcli clean all --dry-run         预览清理计划
   spcli manifest add .\mytool.json  添加清单到个人仓库
   spcli manifest add --github owner/repo  从 GitHub Release 自动生成清单
+  spcli manifest add extras/magpie-ai     从上游 bucket 拉取清单并跟踪
+  spcli manifest sync --all         同步上游清单修改
   spcli source                      查看已安装软件的上游 bucket
   spcli source nu aascer            切换 nu 的上游 bucket
   spcli bucket sync                 同步仓库与本机 bucket

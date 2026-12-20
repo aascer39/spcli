@@ -10,7 +10,7 @@
 - `install`：一键安装软件（优先个人 bucket，支持 `bucket/app`、本地清单路径、URL）
 - `search` / `list` / `status` / `update`：搜索、已安装列表、过期检查与更新
 - `clean`：清理 Scoop 下载缓存与旧版本目录，支持 `--dry-run` 预览
-- `manifest`：校验清单、运行 `checkver -Update` 补全版本与哈希、同步 README 软件表、提交并推送到个人 bucket 仓库；`manifest add --github owner/repo` 可从 GitHub 最新 Release 自动生成清单
+- `manifest`：校验清单、运行 `checkver -Update` 补全版本与哈希、同步 README 软件表、提交并推送到个人 bucket 仓库；`manifest add --github owner/repo` 可从 GitHub 最新 Release 自动生成清单；`manifest add <bucket>/<app>` 从上游 bucket 拉取清单并记录上游来源，`manifest sync` 检查并同步上游修改
 - `bucket`：同步本地仓库 clone 与本机 Scoop bucket
 - `source`（别名 `upstream`）：查看或切换已安装软件的上游 bucket，无需重装
 - `doctor`：检查 scoop / git / pwsh / gh / 代理 / bucket / schema 状态
@@ -41,7 +41,7 @@ spcli doctor
 需要 Go 1.27+（Windows）。
 
 ```pwsh
-go build -trimpath -ldflags "-s -w -X github.com/aascer39/spcli/internal/cli.Version=0.1.1" -o bin/spcli.exe ./cmd/spcli
+go build -trimpath -ldflags "-s -w -X github.com/aascer39/spcli/internal/cli.Version=0.2.0" -o bin/spcli.exe ./cmd/spcli
 ```
 
 运行测试：
@@ -103,10 +103,12 @@ spcli
 ├── update [app...] [--all]
 ├── clean [cache|apps|all] [--dry-run] [--yes] [--keep N]
 ├── manifest
-│   ├── add <manifest.json|url> [--from-bucket <bucket>/<app>] [--github <owner/repo>] [--name N] [--no-push] [--verify]
+│   ├── add <manifest.json|url|bucket/app> [--from-bucket <bucket>/<app>] [--github <owner/repo>] [--name N] [--repo owner/repo] [--ref R] [--no-track] [--no-push] [--verify]
 │   ├── update [app...] [--all] [--no-push]
+│   ├── sync [app...] [--all] [--check] [--dry-run] [--force] [--no-push]
+│   ├── track <bucket>/<app> [--repo owner/repo] [--ref R] [--name N] [--no-push]
 │   ├── validate [app...]
-│   └── list
+│   └── list [--upstream]
 ├── bucket
 │   ├── sync [--no-push]
 │   └── status
@@ -131,10 +133,14 @@ spcli status
 spcli clean all --dry-run
 spcli clean cache --keep 5 --yes
 spcli manifest add .\mytool.json
+spcli manifest add extras/magpie-ai
 spcli manifest add --from-bucket main/uv
 spcli manifest add --github sharkdp/fd
 spcli manifest add --github https://github.com/junegunn/fzf --name fzf
 spcli manifest update --all
+spcli manifest sync --all --check
+spcli manifest sync --all
+spcli manifest track extras/magpie-ai
 spcli manifest validate
 spcli bucket sync
 spcli source
@@ -142,6 +148,33 @@ spcli source nu
 spcli source nu aascer
 spcli source --all aascer --dry-run
 ```
+
+## 上游同步（manifest add / track / sync）
+
+从上游 bucket 复制清单时，`spcli` 会记录上游仓库、文件路径、原始内容哈希和基线快照到个人 bucket 仓库的 `.spcli/upstream/<app>.json`：
+
+```pwsh
+spcli manifest add extras/magpie-ai          # 从官方 extras 拉取并记录上游
+spcli manifest add extras/some-app --name someapp --repo owner/repo
+spcli manifest track main/nu                 # 为已有清单补记上游来源
+spcli manifest list --upstream               # 查看跟踪状态
+```
+
+后续可以检查并同步上游修改：
+
+```pwsh
+spcli manifest sync --all --check            # 只检查上游是否变化
+spcli manifest sync --all --dry-run          # 预览同步结果
+spcli manifest sync --all                    # 同步全部已跟踪应用
+spcli manifest sync magpie-ai winc           # 同步指定应用
+spcli manifest sync magpie-ai --force        # 忽略冲突，强制采用上游清单
+spcli manifest sync --all --no-push          # 只提交本地，不推送
+```
+
+- 内置官方 bucket 映射：`main`、`extras`、`versions`、`java`、`sysinternals`、`nerd-fonts`；其它 bucket 可通过 `--repo owner/repo` 指定，或从本机已添加 bucket 的 git remote 推断。
+- 上游只修改 `version`、`url`、`hash` 等自动字段时直接采用新清单；本地有自定义字段（例如 `notes`）时保留本地修改；本地与上游同时修改同一非自动字段会报告冲突（退出码 4），默认不覆盖，需人工处理或 `--force`。
+- 同步后自动运行 `checkver -Update`、校验清单并同步 README，然后提交推送；默认 commit 信息为 `chore(bucket): sync upstream manifests (<apps>)`。
+- 配合个人 bucket 仓库的 `.github/workflows/upstream-sync.yml` 可每 3 天自动检查上游修改，也支持 `workflow_dispatch` 手动触发。
 
 ## manifest add 流程
 

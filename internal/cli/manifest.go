@@ -20,6 +20,7 @@ import (
 	"github.com/aascer39/spcli/internal/manifest"
 	"github.com/aascer39/spcli/internal/repo"
 	"github.com/aascer39/spcli/internal/ui"
+	"github.com/aascer39/spcli/internal/upstream"
 )
 
 var appNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9+._-]*$`)
@@ -27,11 +28,13 @@ var appNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9+._-]*$`)
 func newManifestCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "manifest",
-		Short: "维护个人 bucket 仓库中的清单（add / update / validate / list）",
+		Short: "维护个人 bucket 仓库中的清单（add / update / sync / validate / list）",
 	}
 	cmd.AddCommand(
 		newManifestAddCmd(),
 		newManifestUpdateCmd(),
+		newManifestSyncCmd(),
+		newManifestTrackCmd(),
 		newManifestValidateCmd(),
 		newManifestListCmd(),
 	)
@@ -81,24 +84,32 @@ func fetchURL(raw string) ([]byte, error) {
 }
 
 func newManifestAddCmd() *cobra.Command {
-	var fromBucket, githubRepo, name string
-	var noPush, verify bool
+	var fromBucket, githubRepo, name, repoOverride, refOverride string
+	var noPush, verify, noTrack bool
 	cmd := &cobra.Command{
-		Use:   "add <manifest.json|url>",
+		Use:   "add <manifest.json|url|bucket/app>",
 		Short: "添加清单到个人 bucket 仓库",
 		Long: `把一份清单加入个人 bucket 仓库并推送到远端。
 
 流程：拉取仓库 → 写入 bucket/<name>.json → 校验（结构 + Scoop schema）
 → 运行 checkver -Update 补全版本/哈希 → 同步 README 软件表 → 提交并推送。
 
-也可以使用 --from-bucket 从其他 bucket 复制清单：
+可以从上游 bucket 复制清单（自动记录上游跟踪信息，后续可用 manifest sync 检查更新）：
+  spcli manifest add extras/magpie-ai
   spcli manifest add --from-bucket main/uv
+  spcli manifest add extras/some-app --name someapp --repo owner/repo
 
 也可以直接从 GitHub 仓库的最新 Release 生成清单：
   spcli manifest add --github BurntSushi/ripgrep
   spcli manifest add --github https://github.com/junegunn/fzf --name fzf`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if fromBucket == "" && githubRepo == "" && len(args) == 1 {
+				if _, _, ok := parseBucketApp(args[0]); ok && !looksLikePath(args[0]) {
+					fromBucket = args[0]
+					args = nil
+				}
+			}
 			sources := 0
 			if len(args) > 0 {
 				sources++
@@ -110,7 +121,7 @@ func newManifestAddCmd() *cobra.Command {
 				sources++
 			}
 			if sources == 0 {
-				return fail(2, fmt.Errorf("请提供清单文件/URL，或使用 --from-bucket <bucket/app> 或 --github <owner/repo>"))
+				return fail(2, fmt.Errorf("请提供清单文件/URL，或使用 <bucket>/<app>、--from-bucket <bucket/app> 或 --github <owner/repo>"))
 			}
 			if sources > 1 {
 				return fail(2, fmt.Errorf("清单来源只能三选一：位置参数、--from-bucket、--github"))
@@ -135,6 +146,7 @@ func newManifestAddCmd() *cobra.Command {
 
 			var data []byte
 			var defaultName string
+			var trackedSource *upstream.Source
 			if githubRepo != "" {
 				ref, perr := github.ParseRepoRef(githubRepo)
 				if perr != nil {
@@ -157,20 +169,20 @@ func newManifestAddCmd() *cobra.Command {
 				defaultName = gen.Name
 				fmt.Printf("已生成清单: %s %s（%d 个架构）\n", gen.Name, gen.Version, len(gen.Assets))
 			} else if fromBucket != "" {
-				parts := strings.SplitN(fromBucket, "/", 2)
-				if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+				srcBucket, app, ok := parseBucketApp(fromBucket)
+				if !ok {
 					return fail(2, fmt.Errorf("--from-bucket 格式应为 <bucket>/<app>"))
 				}
-				srcBucket, app := parts[0], parts[1]
-				srcPath, ok := st.sc.ManifestPath(srcBucket, app)
-				if !ok {
-					return fail(4, fmt.Errorf("在 %s bucket 中找不到 %s", srcBucket, app))
+				src, raw, ferr := fetchUpstreamManifest(srcBucket, app, repoOverride, refOverride)
+				if ferr != nil {
+					return fail(5, fmt.Errorf("从上游 %s 拉取 %s 清单失败: %w", srcBucket, app, ferr))
 				}
-				data, err = os.ReadFile(srcPath)
-				if err != nil {
-					return fail(5, err)
-				}
+				data = raw
 				defaultName = app
+				if !noTrack {
+					trackedSource = &src
+				}
+				fmt.Printf("已从上游 %s/%s 拉取清单: %s\n", srcBucket, app, src.Path)
 			} else {
 				src := args[0]
 				if strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "https://") {
@@ -205,12 +217,17 @@ func newManifestAddCmd() *cobra.Command {
 				return fail(5, err)
 			}
 			rolledBack := false
+			metaRel := upstream.MetadataRelPath(defaultName)
+			metaPath := upstream.MetadataPath(st.repo.Dir, defaultName)
 			rollback := func() {
 				if rolledBack {
 					return
 				}
 				rolledBack = true
 				_ = os.Remove(dest)
+				if trackedSource != nil {
+					_ = os.Remove(metaPath)
+				}
 				st.repo.RestorePaths("README.md")
 			}
 
@@ -251,6 +268,13 @@ func newManifestAddCmd() *cobra.Command {
 				fmt.Fprintf(os.Stderr, "  %s README 同步跳过: %v\n", ui.Yellow(st.color, "!"), err)
 			}
 
+			if trackedSource != nil {
+				if err := upstream.Save(st.repo.Dir, defaultName, *trackedSource); err != nil {
+					rollback()
+					return fail(5, fmt.Errorf("写入上游跟踪元数据失败: %w", err))
+				}
+			}
+
 			if verify {
 				fmt.Println("本地试装验证...")
 				if err := st.runner.Stream("scoop", "install", dest); err != nil {
@@ -259,7 +283,11 @@ func newManifestAddCmd() *cobra.Command {
 				}
 			}
 
-			if err := st.repo.Add(relPath, "README.md"); err != nil {
+			addPaths := []string{relPath, "README.md"}
+			if trackedSource != nil {
+				addPaths = append(addPaths, metaRel)
+			}
+			if err := st.repo.Add(addPaths...); err != nil {
 				rollback()
 				return fail(5, err)
 			}
@@ -288,9 +316,12 @@ func newManifestAddCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&fromBucket, "from-bucket", "", "从其他 bucket 复制清单，格式 <bucket>/<app>")
+	cmd.Flags().StringVar(&fromBucket, "from-bucket", "", "从上游 bucket 复制清单，格式 <bucket>/<app>")
 	cmd.Flags().StringVar(&githubRepo, "github", "", "从 GitHub 仓库最新 Release 自动生成清单，格式 owner/repo 或仓库 URL")
 	cmd.Flags().StringVar(&name, "name", "", "指定软件名（默认取文件名或仓库名）")
+	cmd.Flags().StringVar(&repoOverride, "repo", "", "上游 bucket 对应的 GitHub 仓库（owner/repo），用于非内置 bucket")
+	cmd.Flags().StringVar(&refOverride, "ref", "", "上游仓库分支/引用（默认 HEAD，跟随默认分支）")
+	cmd.Flags().BoolVar(&noTrack, "no-track", false, "从上游 bucket 复制时不记录上游跟踪信息")
 	cmd.Flags().BoolVar(&noPush, "no-push", false, "只提交到本地，不推送远端")
 	cmd.Flags().BoolVar(&verify, "verify", false, "推送前本地试装验证")
 	return cmd
@@ -432,7 +463,8 @@ func newManifestValidateCmd() *cobra.Command {
 }
 
 func newManifestListCmd() *cobra.Command {
-	return &cobra.Command{
+	var showUpstream bool
+	cmd := &cobra.Command{
 		Use:   "list",
 		Short: "列出本地仓库中的清单",
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -458,6 +490,47 @@ func newManifestListCmd() *cobra.Command {
 				metas = append(metas, meta)
 			}
 			sort.Slice(metas, func(i, j int) bool { return metas[i].Name < metas[j].Name })
+
+			if showUpstream {
+				tracked, err := upstream.LoadAll(st.repo.Dir)
+				if err != nil {
+					return fail(5, err)
+				}
+				if st.jsonOut {
+					type row struct {
+						Name        string `json:"name"`
+						Version     string `json:"version"`
+						Bucket      string `json:"upstreamBucket,omitempty"`
+						Repo        string `json:"upstreamRepo,omitempty"`
+						Path        string `json:"upstreamPath,omitempty"`
+						SyncedAt    string `json:"syncedAt,omitempty"`
+						Description string `json:"description"`
+					}
+					rows := make([]row, 0, len(metas))
+					for _, m := range metas {
+						r := row{Name: m.Name, Version: m.Version, Description: m.Description}
+						if s, ok := tracked[m.Name]; ok {
+							r.Bucket, r.Repo, r.Path, r.SyncedAt = s.Bucket, s.Repo, s.Path, s.SyncedAt
+						}
+						rows = append(rows, r)
+					}
+					return ui.JSON(os.Stdout, rows)
+				}
+				rows := make([][]string, 0, len(metas))
+				for _, m := range metas {
+					up := "-"
+					synced := "-"
+					if s, ok := tracked[m.Name]; ok {
+						up = s.Bucket + " (" + s.Repo + "/" + s.Path + ")"
+						if s.SyncedAt != "" {
+							synced = s.SyncedAt
+						}
+					}
+					rows = append(rows, []string{m.Name, m.Version, up, synced})
+				}
+				ui.Table(os.Stdout, []string{"Name", "Version", "Upstream", "SyncedAt"}, rows)
+				return nil
+			}
 
 			if st.jsonOut {
 				type row struct {
@@ -485,6 +558,8 @@ func newManifestListCmd() *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&showUpstream, "upstream", false, "显示上游跟踪信息")
+	return cmd
 }
 
 func yesNo(b bool) string {

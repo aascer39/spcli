@@ -24,6 +24,29 @@ const MetadataDir = ".spcli/upstream"
 // DefaultRef follows the repository's default branch via raw.githubusercontent.com.
 const DefaultRef = "HEAD"
 
+// Sync modes control how an upstream manifest is merged into the local one.
+const (
+	// SyncModeFull syncs the complete upstream manifest, including generated
+	// version/url/hash fields.
+	SyncModeFull = "full"
+	// SyncModeScriptOnly syncs installation logic and other manifest fields
+	// while preserving local version/url/hash values.
+	SyncModeScriptOnly = "script-only"
+)
+
+// NormalizeSyncMode validates a sync mode and returns the stored form.
+// The default full mode is stored as an empty string.
+func NormalizeSyncMode(mode string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", SyncModeFull:
+		return "", nil
+	case SyncModeScriptOnly:
+		return SyncModeScriptOnly, nil
+	default:
+		return "", fmt.Errorf("不支持的同步模式: %q（可选 full 或 script-only）", mode)
+	}
+}
+
 // OfficialRepos maps well-known bucket names to their GitHub repositories.
 var OfficialRepos = map[string]string{
 	"main":         "ScoopInstaller/Main",
@@ -42,6 +65,7 @@ type Source struct {
 	Path           string          `json:"path"`
 	UpstreamSHA256 string          `json:"upstreamSha256"`
 	SyncedAt       string          `json:"syncedAt,omitempty"`
+	SyncMode       string          `json:"syncMode,omitempty"`
 	Baseline       json.RawMessage `json:"baseline"`
 }
 
@@ -165,6 +189,11 @@ func readSource(path string) (Source, error) {
 	if src.Ref == "" {
 		src.Ref = DefaultRef
 	}
+	mode, err := NormalizeSyncMode(src.SyncMode)
+	if err != nil {
+		return Source{}, err
+	}
+	src.SyncMode = mode
 	if len(src.Baseline) == 0 {
 		return Source{}, fmt.Errorf("元数据缺少 baseline")
 	}
@@ -176,6 +205,11 @@ func Save(repoDir, app string, src Source) error {
 	if src.Ref == "" {
 		src.Ref = DefaultRef
 	}
+	mode, err := NormalizeSyncMode(src.SyncMode)
+	if err != nil {
+		return err
+	}
+	src.SyncMode = mode
 	if len(src.Baseline) == 0 {
 		return fmt.Errorf("baseline 不能为空")
 	}

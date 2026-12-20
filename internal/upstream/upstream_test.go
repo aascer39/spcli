@@ -172,6 +172,111 @@ func TestMergeKeepsLocalVersionWhenUpstreamUnchanged(t *testing.T) {
 	}
 }
 
+func TestNormalizeSyncMode(t *testing.T) {
+	cases := map[string]string{"": "", "full": "", "FULL": "", "script-only": SyncModeScriptOnly, " Script-Only ": SyncModeScriptOnly}
+	for in, want := range cases {
+		got, err := NormalizeSyncMode(in)
+		if err != nil || got != want {
+			t.Errorf("NormalizeSyncMode(%q) = (%q, %v), want (%q, nil)", in, got, err, want)
+		}
+	}
+	if _, err := NormalizeSyncMode("bogus"); err == nil {
+		t.Error("expected error for unsupported sync mode")
+	}
+}
+
+func TestSourceSaveLoadSyncMode(t *testing.T) {
+	repoDir := t.TempDir()
+	raw := []byte(`{"version":"1.0","description":"demo"}`)
+	src := NewSource("extras", mustRef(t, "ScoopInstaller/Extras"), "", "bucket/demo.json", raw)
+	src.SyncMode = SyncModeScriptOnly
+	if err := Save(repoDir, "demo", src); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err := Load(repoDir, "demo")
+	if err != nil || !ok {
+		t.Fatalf("Load: ok=%v err=%v", ok, err)
+	}
+	if got.SyncMode != SyncModeScriptOnly {
+		t.Errorf("SyncMode = %q", got.SyncMode)
+	}
+}
+
+func TestHasScriptChanges(t *testing.T) {
+	base := []byte(`{"version":"1.0","pre_install":["old"],"autoupdate":{"architecture":{"64bit":{"url":"https://old/$version"}}}}`)
+	versionOnly := []byte(`{"version":"1.1","pre_install":["old"],"autoupdate":{"architecture":{"64bit":{"url":"https://old/$version"}}}}`)
+	if changed, err := HasScriptChanges(base, versionOnly); err != nil || changed {
+		t.Errorf("version-only change reported script change=%v err=%v", changed, err)
+	}
+	scriptChanged := []byte(`{"version":"1.0","pre_install":["new"],"autoupdate":{"architecture":{"64bit":{"url":"https://old/$version"}}}}`)
+	if changed, err := HasScriptChanges(base, scriptChanged); err != nil || !changed {
+		t.Errorf("pre_install change reported script change=%v err=%v", changed, err)
+	}
+	templateChanged := []byte(`{"version":"1.0","pre_install":["old"],"autoupdate":{"architecture":{"64bit":{"url":"https://new/$version"}}}}`)
+	if changed, err := HasScriptChanges(base, templateChanged); err != nil || !changed {
+		t.Errorf("autoupdate template change reported script change=%v err=%v", changed, err)
+	}
+}
+
+func TestScriptOnlyMergePreservesGeneratedAndSyncsScript(t *testing.T) {
+	base := []byte(`{"version":"0.1.6157","description":"d","architecture":{"64bit":{"url":"https://old/0.1.6157","hash":"h-old"}},"pre_install":["old"],"autoupdate":{"architecture":{"64bit":{"url":"https://old/v$version"}}}}`)
+	local := []byte(`{"version":"0.1.6891","description":"d","architecture":{"64bit":{"url":"https://new/0.1.6891","hash":"h-local"}},"pre_install":["old"],"autoupdate":{"architecture":{"64bit":{"url":"https://old/v$version"}}}}`)
+	incoming := []byte(`{"version":"0.1.6157","description":"d","architecture":{"64bit":{"url":"https://old/0.1.6157","hash":"h-old"}},"pre_install":["new"],"autoupdate":{"architecture":{"64bit":{"url":"https://new/v$version"}}}}`)
+	merged, conflicts, err := MergeWithOptions(base, local, incoming, MergeOptions{ScriptOnly: true})
+	if err != nil || len(conflicts) != 0 {
+		t.Fatalf("err=%v conflicts=%v", err, conflicts)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(merged, &obj); err != nil {
+		t.Fatal(err)
+	}
+	if obj["version"] != "0.1.6891" {
+		t.Errorf("local version not preserved: %v", obj["version"])
+	}
+	arch := obj["architecture"].(map[string]any)["64bit"].(map[string]any)
+	if arch["url"] != "https://new/0.1.6891" || arch["hash"] != "h-local" {
+		t.Errorf("local url/hash not preserved: %v", arch)
+	}
+	pre := obj["pre_install"].([]any)
+	if len(pre) != 1 || pre[0] != "new" {
+		t.Errorf("pre_install not synced: %v", pre)
+	}
+	tmpl := obj["autoupdate"].(map[string]any)["architecture"].(map[string]any)["64bit"].(map[string]any)
+	if tmpl["url"] != "https://new/v$version" {
+		t.Errorf("autoupdate url template not synced: %v", tmpl)
+	}
+}
+
+func TestScriptOnlyForcePreservesLocalGenerated(t *testing.T) {
+	base := []byte(`{"version":"1.0","pre_install":["old"]}`)
+	local := []byte(`{"version":"2.0","pre_install":["mine"]}`)
+	incoming := []byte(`{"version":"1.1","pre_install":["upstream"]}`)
+	merged, conflicts, err := MergeWithOptions(base, local, incoming, MergeOptions{ScriptOnly: true, Force: true})
+	if err != nil || len(conflicts) != 0 {
+		t.Fatalf("err=%v conflicts=%v", err, conflicts)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(merged, &obj); err != nil {
+		t.Fatal(err)
+	}
+	if obj["version"] != "2.0" || obj["pre_install"].([]any)[0] != "upstream" {
+		t.Errorf("merged = %s", merged)
+	}
+}
+
+func TestScriptOnlyMergeKeepsLocalScriptOnConflict(t *testing.T) {
+	base := []byte(`{"version":"1.0","description":"base"}`)
+	local := []byte(`{"version":"2.0","description":"local"}`)
+	incoming := []byte(`{"version":"1.1","description":"upstream"}`)
+	_, conflicts, err := MergeWithOptions(base, local, incoming, MergeOptions{ScriptOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(conflicts) != 1 || conflicts[0] != "description" {
+		t.Fatalf("conflicts = %v, want [description]", conflicts)
+	}
+}
+
 func mustRef(t *testing.T, s string) github.RepoRef {
 	t.Helper()
 	r, err := github.ParseRepoRef(s)

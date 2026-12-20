@@ -88,7 +88,7 @@ func runCheckverToStderr(app string) error {
 }
 
 func newManifestTrackCmd() *cobra.Command {
-	var repoOverride, refOverride, name string
+	var repoOverride, refOverride, name, syncMode string
 	var noPush bool
 	cmd := &cobra.Command{
 		Use:   "track <bucket>/<app>",
@@ -97,6 +97,7 @@ func newManifestTrackCmd() *cobra.Command {
 
 记录后 spcli manifest sync 会定期检查上游清单是否修改：
   spcli manifest track extras/magpie-ai
+  spcli manifest track extras/magpie-ai --sync-mode script-only
   spcli manifest track extras/some-app --repo owner/scoop-bucket --name someapp`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -116,10 +117,15 @@ func newManifestTrackCmd() *cobra.Command {
 				return fail(5, err)
 			}
 
+			mode, merr := upstream.NormalizeSyncMode(syncMode)
+			if merr != nil {
+				return fail(2, merr)
+			}
 			src, _, err := fetchUpstreamManifest(bucket, app, repoOverride, refOverride)
 			if err != nil {
 				return fail(5, fmt.Errorf("获取上游清单失败: %w", err))
 			}
+			src.SyncMode = mode
 			localName := app
 			if name != "" {
 				localName = name
@@ -161,6 +167,7 @@ func newManifestTrackCmd() *cobra.Command {
 	cmd.Flags().StringVar(&repoOverride, "repo", "", "上游 bucket 对应的 GitHub 仓库（owner/repo）")
 	cmd.Flags().StringVar(&refOverride, "ref", "", "上游仓库分支/引用（默认 HEAD）")
 	cmd.Flags().StringVar(&name, "name", "", "个人 bucket 中的软件名（默认与上游一致）")
+	cmd.Flags().StringVar(&syncMode, "sync-mode", "", "上游同步模式：full（默认）或 script-only（仅同步安装脚本，保留本地版本/URL/哈希）")
 	cmd.Flags().BoolVar(&noPush, "no-push", false, "只提交到本地，不推送远端")
 	return cmd
 }
@@ -185,7 +192,10 @@ func newManifestSyncCmd() *cobra.Command {
   spcli manifest sync magpie-ai --force    忽略本地冲突，强制采用上游清单
 
 上游只修改版本/URL/哈希时直接采用新清单；本地有自定义字段时保留本地修改，
-若上游同时修改了同一非自动字段则报告冲突，默认不覆盖。`,
+若上游同时修改了同一非自动字段则报告冲突，默认不覆盖。
+
+syncMode=script-only 的应用只同步安装脚本等非版本字段，保留本地版本/URL/哈希，
+上游仅修改版本字段时不会触发同步。`,
 		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) == 0 && !all {
@@ -326,12 +336,29 @@ func syncOneApp(app string, src upstream.Source, opts syncOptions) (syncResult, 
 	if newHash == src.UpstreamSHA256 {
 		return syncResult{App: app, Status: "up-to-date", Detail: src.Repo + "/" + src.Path}, true
 	}
+	scriptOnly := src.SyncMode == upstream.SyncModeScriptOnly
+	changeLabel := "上游已修改"
+	if scriptOnly {
+		scriptChanged, serr := upstream.HasScriptChanges(src.Baseline, raw)
+		if serr != nil {
+			return failRes("error", "比较上游脚本失败: %v", serr)
+		}
+		if !scriptChanged {
+			return syncResult{
+				App:    app,
+				Status: "up-to-date",
+				Detail: fmt.Sprintf("上游仅修改版本字段（script-only 忽略，%s -> %s）", upstream.ShortHash(src.UpstreamSHA256, 8), upstream.ShortHash(newHash, 8)),
+			}, true
+		}
+		changeLabel = "上游安装脚本已修改"
+	}
+	hashDetail := fmt.Sprintf("%s (%s -> %s)", changeLabel, upstream.ShortHash(src.UpstreamSHA256, 8), upstream.ShortHash(newHash, 8))
 	if opts.check {
-		return syncResult{
-			App:    app,
-			Status: "changed",
-			Detail: fmt.Sprintf("上游已修改 (%s -> %s)", upstream.ShortHash(src.UpstreamSHA256, 8), upstream.ShortHash(newHash, 8)),
-		}, true
+		status := "changed"
+		if scriptOnly {
+			status = "script-changed"
+		}
+		return syncResult{App: app, Status: status, Detail: hashDetail}, true
 	}
 
 	localPath := manifestPathInRepo(app)
@@ -341,10 +368,11 @@ func syncOneApp(app string, src upstream.Source, opts syncOptions) (syncResult, 
 	}
 	var merged []byte
 	var conflicts []string
-	if opts.force {
+	mergeOpts := upstream.MergeOptions{ScriptOnly: scriptOnly, Force: opts.force}
+	if opts.force && !scriptOnly {
 		merged = append([]byte(nil), raw...)
 	} else {
-		merged, conflicts, err = upstream.Merge(src.Baseline, local, raw)
+		merged, conflicts, err = upstream.MergeWithOptions(src.Baseline, local, raw, mergeOpts)
 		if err != nil {
 			return failRes("error", "合并上游清单失败: %v", err)
 		}
@@ -353,11 +381,7 @@ func syncOneApp(app string, src upstream.Source, opts syncOptions) (syncResult, 
 		}
 	}
 	if opts.dryRun {
-		return syncResult{
-			App:    app,
-			Status: "would-sync",
-			Detail: fmt.Sprintf("上游已修改 (%s -> %s)", upstream.ShortHash(src.UpstreamSHA256, 8), upstream.ShortHash(newHash, 8)),
-		}, true
+		return syncResult{App: app, Status: "would-sync", Detail: hashDetail}, true
 	}
 
 	metaPath := upstream.MetadataPath(st.repo.Dir, app)

@@ -84,7 +84,7 @@ func fetchURL(raw string) ([]byte, error) {
 }
 
 func newManifestAddCmd() *cobra.Command {
-	var fromBucket, githubRepo, name, repoOverride, refOverride string
+	var fromBucket, githubRepo, name, repoOverride, refOverride, syncMode string
 	var noPush, verify, noTrack bool
 	cmd := &cobra.Command{
 		Use:   "add <manifest.json|url|bucket/app>",
@@ -96,6 +96,7 @@ func newManifestAddCmd() *cobra.Command {
 
 可以从上游 bucket 复制清单（自动记录上游跟踪信息，后续可用 manifest sync 检查更新）：
   spcli manifest add extras/magpie-ai
+  spcli manifest add extras/magpie-ai --sync-mode script-only
   spcli manifest add --from-bucket main/uv
   spcli manifest add extras/some-app --name someapp --repo owner/repo
 
@@ -125,6 +126,13 @@ func newManifestAddCmd() *cobra.Command {
 			}
 			if sources > 1 {
 				return fail(2, fmt.Errorf("清单来源只能三选一：位置参数、--from-bucket、--github"))
+			}
+			mode, merr := upstream.NormalizeSyncMode(syncMode)
+			if merr != nil {
+				return fail(2, merr)
+			}
+			if mode != "" && (fromBucket == "" || noTrack) {
+				return fail(2, fmt.Errorf("--sync-mode 仅能与从上游 bucket 复制并记录跟踪一起使用"))
 			}
 
 			lock, err := repo.AcquireLock()
@@ -180,6 +188,7 @@ func newManifestAddCmd() *cobra.Command {
 				data = raw
 				defaultName = app
 				if !noTrack {
+					src.SyncMode = mode
 					trackedSource = &src
 				}
 				fmt.Printf("已从上游 %s/%s 拉取清单: %s\n", srcBucket, app, src.Path)
@@ -321,6 +330,7 @@ func newManifestAddCmd() *cobra.Command {
 	cmd.Flags().StringVar(&name, "name", "", "指定软件名（默认取文件名或仓库名）")
 	cmd.Flags().StringVar(&repoOverride, "repo", "", "上游 bucket 对应的 GitHub 仓库（owner/repo），用于非内置 bucket")
 	cmd.Flags().StringVar(&refOverride, "ref", "", "上游仓库分支/引用（默认 HEAD，跟随默认分支）")
+	cmd.Flags().StringVar(&syncMode, "sync-mode", "", "上游同步模式：full（默认）或 script-only（仅同步安装脚本，保留本地版本/URL/哈希）")
 	cmd.Flags().BoolVar(&noTrack, "no-track", false, "从上游 bucket 复制时不记录上游跟踪信息")
 	cmd.Flags().BoolVar(&noPush, "no-push", false, "只提交到本地，不推送远端")
 	cmd.Flags().BoolVar(&verify, "verify", false, "推送前本地试装验证")
@@ -503,6 +513,7 @@ func newManifestListCmd() *cobra.Command {
 						Bucket      string `json:"upstreamBucket,omitempty"`
 						Repo        string `json:"upstreamRepo,omitempty"`
 						Path        string `json:"upstreamPath,omitempty"`
+						SyncMode    string `json:"syncMode,omitempty"`
 						SyncedAt    string `json:"syncedAt,omitempty"`
 						Description string `json:"description"`
 					}
@@ -511,6 +522,7 @@ func newManifestListCmd() *cobra.Command {
 						r := row{Name: m.Name, Version: m.Version, Description: m.Description}
 						if s, ok := tracked[m.Name]; ok {
 							r.Bucket, r.Repo, r.Path, r.SyncedAt = s.Bucket, s.Repo, s.Path, s.SyncedAt
+							r.SyncMode = s.SyncMode
 						}
 						rows = append(rows, r)
 					}
@@ -519,16 +531,21 @@ func newManifestListCmd() *cobra.Command {
 				rows := make([][]string, 0, len(metas))
 				for _, m := range metas {
 					up := "-"
+					mode := "-"
 					synced := "-"
 					if s, ok := tracked[m.Name]; ok {
 						up = s.Bucket + " (" + s.Repo + "/" + s.Path + ")"
+						mode = s.SyncMode
+						if mode == "" {
+							mode = upstream.SyncModeFull
+						}
 						if s.SyncedAt != "" {
 							synced = s.SyncedAt
 						}
 					}
-					rows = append(rows, []string{m.Name, m.Version, up, synced})
+					rows = append(rows, []string{m.Name, m.Version, up, mode, synced})
 				}
-				ui.Table(os.Stdout, []string{"Name", "Version", "Upstream", "SyncedAt"}, rows)
+				ui.Table(os.Stdout, []string{"Name", "Version", "Upstream", "Mode", "SyncedAt"}, rows)
 				return nil
 			}
 

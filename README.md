@@ -103,10 +103,10 @@ spcli
 ├── update [app...] [--all]
 ├── clean [cache|apps|all] [--dry-run] [--yes] [--keep N]
 ├── manifest
-│   ├── add <manifest.json|url|bucket/app> [--from-bucket <bucket>/<app>] [--github <owner/repo>] [--name N] [--repo owner/repo] [--ref R] [--no-track] [--no-push] [--verify]
+│   ├── add <manifest.json|url|bucket/app> [--from-bucket <bucket>/<app>] [--github <owner/repo>] [--name N] [--repo owner/repo] [--ref R] [--sync-mode full|script-only] [--no-track] [--no-push] [--verify]
 │   ├── update [app...] [--all] [--no-push]
 │   ├── sync [app...] [--all] [--check] [--dry-run] [--force] [--no-push]
-│   ├── track <bucket>/<app> [--repo owner/repo] [--ref R] [--name N] [--no-push]
+│   ├── track <bucket>/<app> [--repo owner/repo] [--ref R] [--name N] [--sync-mode full|script-only] [--no-push]
 │   ├── validate [app...]
 │   └── list [--upstream]
 ├── bucket
@@ -134,6 +134,7 @@ spcli clean all --dry-run
 spcli clean cache --keep 5 --yes
 spcli manifest add .\mytool.json
 spcli manifest add extras/magpie-ai
+spcli manifest add extras/magpie-ai --sync-mode script-only
 spcli manifest add --from-bucket main/uv
 spcli manifest add --github sharkdp/fd
 spcli manifest add --github https://github.com/junegunn/fzf --name fzf
@@ -141,6 +142,7 @@ spcli manifest update --all
 spcli manifest sync --all --check
 spcli manifest sync --all
 spcli manifest track extras/magpie-ai
+spcli manifest track extras/magpie-ai --sync-mode script-only
 spcli manifest validate
 spcli bucket sync
 spcli source
@@ -155,9 +157,11 @@ spcli source --all aascer --dry-run
 
 ```pwsh
 spcli manifest add extras/magpie-ai          # 从官方 extras 拉取并记录上游
+spcli manifest add extras/magpie-ai --sync-mode script-only
 spcli manifest add extras/some-app --name someapp --repo owner/repo
 spcli manifest track main/nu                 # 为已有清单补记上游来源
-spcli manifest list --upstream               # 查看跟踪状态
+spcli manifest track extras/magpie-ai --sync-mode script-only
+spcli manifest list --upstream               # 查看跟踪状态与同步模式
 ```
 
 后续可以检查并同步上游修改：
@@ -173,6 +177,8 @@ spcli manifest sync --all --no-push          # 只提交本地，不推送
 
 - 内置官方 bucket 映射：`main`、`extras`、`versions`、`java`、`sysinternals`、`nerd-fonts`；其它 bucket 可通过 `--repo owner/repo` 指定，或从本机已添加 bucket 的 git remote 推断。
 - 上游只修改 `version`、`url`、`hash` 等自动字段时直接采用新清单；本地有自定义字段（例如 `notes`）时保留本地修改；本地与上游同时修改同一非自动字段会报告冲突（退出码 4），默认不覆盖，需人工处理或 `--force`。
+- 同步模式 `full`（默认）：完整同步上游清单；`script-only`：只同步 `pre_install`、`installer`、`shortcuts`、`persist`、`checkver`、`autoupdate` 等安装脚本与元数据，保留本地 `version`、具体 `url`/`hash`。上游仅修改版本字段时不会触发同步，版本由本清单自己的 `checkver`/`autoupdate` 或 `manifest update` 更新。
+- 例如 `magpie-ai` 配置为 `script-only`，安装脚本来自 `ScoopInstaller/Extras`，版本跟踪 Magpie latest 通道。
 - 同步后自动运行 `checkver -Update`、校验清单并同步 README，然后提交推送；默认 commit 信息为 `chore(bucket): sync upstream manifests (<apps>)`。
 - 配合个人 bucket 仓库的 `.github/workflows/upstream-sync.yml` 可每 3 天自动检查上游修改，也支持 `workflow_dispatch` 手动触发。
 

@@ -18,6 +18,21 @@ func isGeneratedKey(key string) bool {
 	return false
 }
 
+// isPreservedGeneratedPath reports whether path points to a concrete generated
+// field that script-only sync keeps from the local manifest. Templates under
+// autoupdate are installation logic and are intentionally not preserved.
+func isPreservedGeneratedPath(path string) bool {
+	if path == "version" || path == "url" || path == "hash" {
+		return true
+	}
+	parts := strings.Split(path, ".")
+	if len(parts) >= 2 && parts[0] == "architecture" {
+		last := parts[len(parts)-1]
+		return last == "url" || last == "hash"
+	}
+	return false
+}
+
 func parseObject(data []byte, label string) (map[string]any, error) {
 	var obj map[string]any
 	if err := json.Unmarshal(data, &obj); err != nil {
@@ -37,20 +52,32 @@ func joinPath(prefix, key string) string {
 }
 
 func compareIgnoringGenerated(a, b any) bool {
+	return compareIgnoringPath(a, b, "", func(_ string) bool { return false }, true)
+}
+
+func compareIgnoringPath(a, b any, prefix string, skip func(string) bool, skipGeneratedKeys bool) bool {
 	am, aok := a.(map[string]any)
 	bm, bok := b.(map[string]any)
 	if aok && bok {
 		for k, av := range am {
-			if isGeneratedKey(k) {
+			if skipGeneratedKeys && isGeneratedKey(k) {
+				continue
+			}
+			path := joinPath(prefix, k)
+			if skip(path) {
 				continue
 			}
 			bv, exists := bm[k]
-			if !exists || !compareIgnoringGenerated(av, bv) {
+			if !exists || !compareIgnoringPath(av, bv, path, skip, skipGeneratedKeys) {
 				return false
 			}
 		}
 		for k := range bm {
-			if isGeneratedKey(k) {
+			if skipGeneratedKeys && isGeneratedKey(k) {
+				continue
+			}
+			path := joinPath(prefix, k)
+			if skip(path) {
 				continue
 			}
 			if _, exists := am[k]; !exists {
@@ -60,6 +87,21 @@ func compareIgnoringGenerated(a, b any) bool {
 		return true
 	}
 	return reflect.DeepEqual(a, b)
+}
+
+// HasScriptChanges reports whether incoming changes installation logic or any
+// other non-version field relative to baseline. Concrete version/url/hash
+// fields are ignored while autoupdate templates remain part of the script.
+func HasScriptChanges(baseline, incoming []byte) (bool, error) {
+	base, err := parseObject(baseline, "baseline ")
+	if err != nil {
+		return false, err
+	}
+	next, err := parseObject(incoming, "上游清单")
+	if err != nil {
+		return false, err
+	}
+	return !compareIgnoringPath(base, next, "", isPreservedGeneratedPath, false), nil
 }
 
 // HasCustomChanges reports whether local differs from the upstream baseline in
@@ -86,7 +128,7 @@ func samePresence(a any, aok bool, b any, bok bool) bool {
 	return reflect.DeepEqual(a, b)
 }
 
-func mergeMaps(prefix string, base, local, incoming map[string]any, conflicts *[]string) map[string]any {
+func mergeMaps(prefix string, base, local, incoming map[string]any, conflicts *[]string, preserveGenerated bool) map[string]any {
 	keys := map[string]struct{}{}
 	for k := range base {
 		keys[k] = struct{}{}
@@ -110,6 +152,16 @@ func mergeMaps(prefix string, base, local, incoming map[string]any, conflicts *[
 		lv, lok := local[k]
 		iv, iok := incoming[k]
 
+		// In script-only mode the local version/url/hash always win.
+		if preserveGenerated && isPreservedGeneratedPath(path) {
+			if lok {
+				out[k] = lv
+			} else if iok {
+				out[k] = iv
+			}
+			continue
+		}
+
 		switch {
 		case samePresence(lv, lok, iv, iok):
 			if lok {
@@ -132,7 +184,7 @@ func mergeMaps(prefix string, base, local, incoming map[string]any, conflicts *[
 				if bm == nil {
 					bm = map[string]any{}
 				}
-				out[k] = mergeMaps(path, bm, lm, im, conflicts)
+				out[k] = mergeMaps(path, bm, lm, im, conflicts, preserveGenerated)
 				continue
 			}
 			if isGeneratedKey(k) {
@@ -150,11 +202,49 @@ func mergeMaps(prefix string, base, local, incoming map[string]any, conflicts *[
 	return out
 }
 
+// MergeOptions controls how an upstream manifest is merged.
+type MergeOptions struct {
+	// ScriptOnly preserves the local concrete version/url/hash fields and only
+	// applies installation-script and other non-generated changes.
+	ScriptOnly bool
+	// Force discards local script customizations and conflicts. In script-only
+	// mode concrete generated fields are still preserved from local.
+	Force bool
+}
+
+func marshalMerged(obj map[string]any) ([]byte, error) {
+	out, err := json.MarshalIndent(obj, "", "    ")
+	if err != nil {
+		return nil, err
+	}
+	return append(out, '\n'), nil
+}
+
+func preserveGeneratedFromLocal(prefix string, local, incoming map[string]any) {
+	for k, lv := range local {
+		path := joinPath(prefix, k)
+		if isPreservedGeneratedPath(path) {
+			incoming[k] = lv
+			continue
+		}
+		lm, lok := lv.(map[string]any)
+		im, iok := incoming[k].(map[string]any)
+		if lok && iok {
+			preserveGeneratedFromLocal(path, lm, im)
+		}
+	}
+}
+
 // Merge combines the upstream baseline, the current local manifest and the new
 // upstream manifest. If local only has generated-field changes, the new
 // upstream bytes are returned unchanged. Otherwise local custom fields are
 // preserved and conflicting non-generated fields are reported in conflicts.
 func Merge(baseline, local, incoming []byte) (merged []byte, conflicts []string, err error) {
+	return MergeWithOptions(baseline, local, incoming, MergeOptions{})
+}
+
+// MergeWithOptions combines manifests using the requested sync policy.
+func MergeWithOptions(baseline, local, incoming []byte, opts MergeOptions) (merged []byte, conflicts []string, err error) {
 	baseObj, err := parseObject(baseline, "baseline ")
 	if err != nil {
 		return nil, nil, err
@@ -167,15 +257,22 @@ func Merge(baseline, local, incoming []byte) (merged []byte, conflicts []string,
 	if err != nil {
 		return nil, nil, err
 	}
-	if compareIgnoringGenerated(baseObj, localObj) {
+	if opts.Force {
+		if !opts.ScriptOnly {
+			return append([]byte(nil), incoming...), nil, nil
+		}
+		preserveGeneratedFromLocal("", localObj, incomingObj)
+		out, err := marshalMerged(incomingObj)
+		return out, nil, err
+	}
+	if !opts.ScriptOnly && compareIgnoringGenerated(baseObj, localObj) {
 		return append([]byte(nil), incoming...), nil, nil
 	}
-	mergedObj := mergeMaps("", baseObj, localObj, incomingObj, &conflicts)
-	out, err := json.MarshalIndent(mergedObj, "", "    ")
+	mergedObj := mergeMaps("", baseObj, localObj, incomingObj, &conflicts, opts.ScriptOnly)
+	out, err := marshalMerged(mergedObj)
 	if err != nil {
 		return nil, conflicts, err
 	}
-	out = append(out, '\n')
 	return out, conflicts, nil
 }
 

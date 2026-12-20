@@ -3,6 +3,7 @@ package scoop
 import (
 	"cmp"
 	"encoding/json"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
@@ -10,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -28,6 +28,20 @@ type AppStatus struct {
 	Hold             bool
 	Deprecated       bool
 	Removed          bool
+	Unknown          bool
+	Error            string
+	Global           bool
+	Architecture     string
+	Source           string
+	Bucket           string
+	URL              string
+	Updated          time.Time
+}
+
+// StatusOptions controls local status calculation.
+type StatusOptions struct {
+	// Offline skips remote/UNC manifest reads and marks those apps unknown.
+	Offline bool
 }
 
 type statusOptions struct {
@@ -37,53 +51,81 @@ type statusOptions struct {
 }
 
 type statusContext struct {
-	localApps  string
-	globalApps string
-	opts       statusOptions
+	opts     statusOptions
+	offline  bool
+	appsDirs []string
+	proxy    string
 }
 
-// LocalStatuses checks all locally installed apps (local and global) in Go,
-// replicating `scoop status --local` without spawning PowerShell. Only apps
-// that need attention (outdated, failed, held, deprecated, removed or missing
-// dependencies) are returned, in the same order Scoop lists them.
-func (s *Scoop) LocalStatuses() []AppStatus {
-	cfg := readScoopConfig()
-	opts := statusOptions{
+func statusOptionsFromConfig(cfg map[string]any) statusOptions {
+	return statusOptions{
 		forceUpdate:   configBool(cfg, "force_update"),
 		noJunction:    configBool(cfg, "no_junction"),
 		updateNightly: configBool(cfg, "update_nightly"),
 	}
-	ctx := statusContext{localApps: s.AppsDir(), opts: opts}
-	if g := s.globalRoot(cfg); g != "" && !strings.EqualFold(filepath.Clean(g), filepath.Clean(s.Root)) {
-		ctx.globalApps = filepath.Join(g, "apps")
-	}
-
-	var out []AppStatus
-	for _, appsDir := range []string{ctx.localApps, ctx.globalApps} {
-		if appsDir == "" {
-			continue
-		}
-		entries, err := os.ReadDir(appsDir)
-		if err != nil {
-			continue
-		}
-		var names []string
-		for _, e := range entries {
-			if e.IsDir() && !strings.EqualFold(e.Name(), "scoop") {
-				names = append(names, e.Name())
-			}
-		}
-		slices.Sort(names)
-		for _, app := range names {
-			if st, ok := s.appStatus(app, appsDir, ctx); ok {
-				out = append(out, st)
-			}
-		}
-	}
-	return out
 }
 
-func (s *Scoop) globalRoot(cfg map[string]any) string {
+// ListStatuses returns the computed status of every installed app (local and
+// global), in the same order as ListApps.
+func (s *Scoop) ListStatuses(opts StatusOptions) ([]AppStatus, error) {
+	root := s.effectiveRoot()
+	cfg := readScoopConfigForRoot(root)
+	apps, err := s.listApps(root, cfg)
+	if err != nil {
+		return nil, err
+	}
+	dirs := appDirs(root, cfg)
+	ctx := statusContext{
+		opts:    statusOptionsFromConfig(cfg),
+		offline: opts.Offline,
+		proxy:   proxyFromConfig(cfg, s.Runner),
+	}
+	for _, d := range dirs {
+		ctx.appsDirs = append(ctx.appsDirs, d.path)
+	}
+	out := make([]AppStatus, 0, len(apps))
+	for _, app := range apps {
+		out = append(out, s.appStatus(app, ctx))
+	}
+	return out, nil
+}
+
+// LocalStatusesWithOptions returns only apps that need attention.
+func (s *Scoop) LocalStatusesWithOptions(opts StatusOptions) ([]AppStatus, error) {
+	all, err := s.ListStatuses(opts)
+	if err != nil {
+		return nil, err
+	}
+	var out []AppStatus
+	for _, st := range all {
+		if statusNeedsAttention(st) {
+			out = append(out, st)
+		}
+	}
+	return out, nil
+}
+
+// LocalStatusesChecked is LocalStatuses with an error return for unreadable
+// apps directories and other local discovery failures.
+func (s *Scoop) LocalStatusesChecked() ([]AppStatus, error) {
+	return s.LocalStatusesWithOptions(StatusOptions{})
+}
+
+// LocalStatuses checks all locally installed apps (local and global) in Go,
+// replicating `scoop status --local` without spawning PowerShell. Only apps
+// that need attention (outdated, failed, held, deprecated, removed, unknown or
+// missing dependencies) are returned, in the same order Scoop lists them.
+func (s *Scoop) LocalStatuses() []AppStatus {
+	statuses, _ := s.LocalStatusesChecked()
+	return statuses
+}
+
+func statusNeedsAttention(st AppStatus) bool {
+	return st.Outdated || st.Failed || st.Deprecated || st.Removed ||
+		len(st.MissingDeps) > 0 || st.Unknown || st.Error != ""
+}
+
+func globalRootFrom(cfg map[string]any) string {
 	if v := strings.TrimSpace(os.Getenv("SCOOP_GLOBAL")); v != "" {
 		return v
 	}
@@ -96,43 +138,53 @@ func (s *Scoop) globalRoot(cfg map[string]any) string {
 	return ""
 }
 
-func (s *Scoop) appStatus(app, appsDir string, ctx statusContext) (AppStatus, bool) {
-	appDir := filepath.Join(appsDir, app)
-	currentDir := filepath.Join(appDir, "current")
-	_, curErr := os.Stat(currentDir)
-	hasCurrent := ctx.opts.noJunction || curErr == nil
-
-	version := detectInstalledVersion(appDir, ctx.opts.noJunction)
-	info := readStatusInstallInfo(appDir, version)
-
+func (s *Scoop) appStatus(app InstalledApp, ctx statusContext) AppStatus {
 	st := AppStatus{
-		Name:             app,
-		InstalledVersion: version,
-		LatestVersion:    version,
-		Failed:           !(hasCurrent && version != ""),
-		Hold:             info.hold,
+		Name:             app.Name,
+		InstalledVersion: app.Version,
+		LatestVersion:    app.Version,
+		Failed:           app.Failed,
+		Hold:             app.Hold,
+		Deprecated:       app.Deprecated,
+		Global:           app.Global,
+		Architecture:     app.Architecture,
+		Source:           app.Source,
+		Bucket:           app.Bucket,
+		URL:              app.URL,
+		Updated:          app.Updated,
 	}
 
-	// Scoop's Find-BucketDirectory defaults an empty bucket name to "main".
-	depBucket := info.bucket
-	if depBucket == "" {
-		depBucket = "main"
+	if app.InfoErr != nil {
+		st.Unknown = true
+		st.Error = app.InfoErr.Error()
+		return st
 	}
-	st.Deprecated = hasDeprecatedManifest(s.BucketDir(depBucket), app)
 
-	manifestData := s.loadStatusManifest(app, info)
-	var m struct {
-		Version string          `json:"version"`
-		Depends json.RawMessage `json:"depends"`
-	}
-	manifestOK := len(manifestData) > 0 && json.Unmarshal(manifestData, &m) == nil
-	if !manifestOK {
+	manifestData, state, loadErr := s.loadStatusManifest(app, ctx)
+	switch state {
+	case manifestMissing:
 		st.Removed = true
-	} else {
-		if m.Version != "" {
-			st.LatestVersion = m.Version
+	case manifestUnknown:
+		st.Unknown = true
+		if loadErr != nil {
+			st.Error = loadErr.Error()
 		}
-		if st.InstalledVersion != "" && st.LatestVersion != "" {
+	case manifestError:
+		st.Unknown = true
+		if loadErr != nil {
+			st.Error = loadErr.Error()
+		} else {
+			st.Error = "读取清单失败"
+		}
+	default:
+		version, depends, err := parseStatusManifest(manifestData)
+		if err != nil {
+			st.Unknown = true
+			st.Error = err.Error()
+			break
+		}
+		st.LatestVersion = version
+		if st.InstalledVersion != "" {
 			res := CompareVersions(st.InstalledVersion, st.LatestVersion, ctx.opts.updateNightly)
 			if ctx.opts.forceUpdate {
 				st.Outdated = res != 0
@@ -140,60 +192,122 @@ func (s *Scoop) appStatus(app, appsDir string, ctx statusContext) (AppStatus, bo
 				st.Outdated = res > 0
 			}
 		}
-		for _, dep := range parseDepends(m.Depends) {
+		for _, dep := range parseDepends(depends) {
 			if !s.appInstalled(dep, ctx) {
 				st.MissingDeps = append(st.MissingDeps, dep)
 			}
 		}
 	}
-
-	if !st.Outdated && !st.Failed && !st.Deprecated && !st.Removed && len(st.MissingDeps) == 0 {
-		return AppStatus{}, false
-	}
-	return st, true
+	return st
 }
 
-func (s *Scoop) loadStatusManifest(app string, info statusInstallInfo) []byte {
-	if info.bucket != "" {
-		p, ok := s.findManifestFile(info.bucket, app)
-		if !ok {
-			return nil
+func parseStatusManifest(data []byte) (string, json.RawMessage, error) {
+	data = stripBOM(data)
+	var m *struct {
+		Version string          `json:"version"`
+		Depends json.RawMessage `json:"depends"`
+	}
+	if err := json.Unmarshal(data, &m); err != nil {
+		return "", nil, fmt.Errorf("解析清单失败: %v", err)
+	}
+	if m == nil {
+		return "", nil, fmt.Errorf("解析清单失败: 清单必须是 JSON 对象")
+	}
+	if strings.TrimSpace(m.Version) == "" {
+		return "", nil, fmt.Errorf("解析清单失败: 清单缺少 version")
+	}
+	return m.Version, m.Depends, nil
+}
+
+type manifestState int
+
+const (
+	manifestOK manifestState = iota
+	manifestMissing
+	manifestUnknown
+	manifestError
+)
+
+// statusReadFile reads manifest files from disk. It is a variable so tests can
+// stub UNC share reads without touching a real network share.
+var statusReadFile = os.ReadFile
+
+func (s *Scoop) loadStatusManifest(app InstalledApp, ctx statusContext) ([]byte, manifestState, error) {
+	if app.Bucket != "" {
+		return s.loadBucketManifest(app.Bucket, app.Name)
+	}
+	if app.URL != "" {
+		if isUNCManifestPath(app.URL) {
+			if ctx.offline {
+				return nil, manifestUnknown, nil
+			}
+			data, err := statusReadFile(app.URL)
+			if err != nil {
+				return nil, manifestUnknown, fmt.Errorf("读取 UNC 清单失败: %w", err)
+			}
+			return data, manifestOK, nil
 		}
-		data, err := os.ReadFile(p)
+		if isHTTPManifestURL(app.URL) {
+			if ctx.offline {
+				return nil, manifestUnknown, nil
+			}
+			data, err := s.fetchManifestURL(app.URL, ctx.proxy)
+			if err != nil {
+				return nil, manifestError, fmt.Errorf("读取远程清单失败: %w", err)
+			}
+			return data, manifestOK, nil
+		}
+		data, err := os.ReadFile(app.URL)
 		if err != nil {
-			return nil
+			if os.IsNotExist(err) {
+				return nil, manifestMissing, nil
+			}
+			return nil, manifestError, err
 		}
-		return data
+		return data, manifestOK, nil
 	}
-	if info.url == "" {
-		return nil
-	}
-	if isRemoteManifestURL(info.url) {
-		data, err := s.fetchManifestURL(info.url)
-		if err == nil {
-			return data
-		}
-		// Scoop falls back to parse_json on the URL as a local path after a
-		// failed remote fetch.
-	}
-	data, err := os.ReadFile(info.url)
+	return nil, manifestUnknown, fmt.Errorf("安装元数据缺少 bucket 或 url")
+}
+
+func (s *Scoop) loadBucketManifest(bucket, app string) ([]byte, manifestState, error) {
+	p, found, err := s.findManifestFileChecked(bucket, app)
 	if err != nil {
-		return nil
+		return nil, manifestError, err
 	}
-	return data
+	if !found {
+		return nil, manifestMissing, nil
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, manifestMissing, nil
+		}
+		return nil, manifestError, err
+	}
+	return data, manifestOK, nil
+}
+
+func isUNCManifestPath(u string) bool {
+	return strings.HasPrefix(u, `\\`) || strings.HasPrefix(u, "//")
+}
+
+func isHTTPManifestURL(u string) bool {
+	lower := strings.ToLower(u)
+	return strings.HasPrefix(lower, "http://") ||
+		strings.HasPrefix(lower, "https://") ||
+		strings.HasPrefix(lower, "ftp://") ||
+		strings.HasPrefix(lower, "ftps://")
 }
 
 func isRemoteManifestURL(u string) bool {
-	return strings.HasPrefix(u, `\\`) ||
-		strings.HasPrefix(u, "http://") ||
-		strings.HasPrefix(u, "https://") ||
-		strings.HasPrefix(u, "ftp://") ||
-		strings.HasPrefix(u, "ftps://")
+	return isUNCManifestPath(u) || isHTTPManifestURL(u)
 }
 
-func (s *Scoop) fetchManifestURL(rawURL string) ([]byte, error) {
+const maxManifestBytes = 4 << 20
+
+func (s *Scoop) fetchManifestURL(rawURL, proxy string) ([]byte, error) {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
-	if proxy := s.ScoopProxy(); proxy != "" {
+	if proxy != "" {
 		if pu, err := url.Parse(proxy); err == nil {
 			tr.Proxy = http.ProxyURL(pu)
 		}
@@ -205,9 +319,16 @@ func (s *Scoop) fetchManifestURL(rawURL string) ([]byte, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, os.ErrNotExist
+		return nil, fmt.Errorf("HTTP %s", resp.Status)
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxManifestBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxManifestBytes {
+		return nil, fmt.Errorf("远程清单超过 %d 字节限制", maxManifestBytes)
+	}
+	return data, nil
 }
 
 func (s *Scoop) appInstalled(dep string, ctx statusContext) bool {
@@ -215,11 +336,8 @@ func (s *Scoop) appInstalled(dep string, ctx statusContext) bool {
 	if name == "" {
 		return true
 	}
-	for _, appsDir := range []string{ctx.localApps, ctx.globalApps} {
-		if appsDir == "" {
-			continue
-		}
-		if detectInstalledVersion(filepath.Join(appsDir, name), ctx.opts.noJunction) != "" {
+	for _, dir := range ctx.appsDirs {
+		if detectInstalledVersion(filepath.Join(dir, name), ctx.opts.noJunction) != "" {
 			return true
 		}
 	}
@@ -261,144 +379,6 @@ func parseDepends(raw json.RawMessage) []string {
 	return nil
 }
 
-type statusInstallInfo struct {
-	bucket string
-	url    string
-	hold   bool
-}
-
-func readStatusInstallInfo(appDir, version string) statusInstallInfo {
-	dir := filepath.Join(appDir, version)
-	for _, name := range []string{"scoop-install.json", "install.json"} {
-		p := filepath.Join(dir, name)
-		data, err := os.ReadFile(p)
-		if err != nil {
-			continue
-		}
-		var raw struct {
-			Bucket string `json:"bucket"`
-			URL    string `json:"url"`
-			Hold   bool   `json:"hold"`
-		}
-		if err := json.Unmarshal(data, &raw); err != nil {
-			return statusInstallInfo{}
-		}
-		return statusInstallInfo{bucket: raw.Bucket, url: raw.URL, hold: raw.Hold}
-	}
-	return statusInstallInfo{}
-}
-
-func detectInstalledVersion(appDir string, noJunction bool) string {
-	version := ""
-	if !noJunction {
-		currentDir := filepath.Join(appDir, "current")
-		version = manifestVersion(filepath.Join(currentDir, "scoop-manifest.json"))
-		if version == "" {
-			version = manifestVersion(filepath.Join(currentDir, "manifest.json"))
-		}
-		if version == "nightly" {
-			if target := resolveLink(currentDir); target != "" {
-				version = filepath.Base(target)
-			} else {
-				version = ""
-			}
-		}
-	}
-	if version == "" {
-		version = installedVersionFallback(appDir)
-	}
-	return version
-}
-
-func manifestVersion(path string) string {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return ""
-	}
-	var m struct {
-		Version string `json:"version"`
-	}
-	if json.Unmarshal(data, &m) != nil {
-		return ""
-	}
-	return m.Version
-}
-
-// installedVersionFallback mirrors Get-InstalledVersion: version directories
-// are ordered by the LastWriteTimeUtc of their install metadata and the newest
-// one wins.
-func installedVersionFallback(appDir string) string {
-	entries, err := os.ReadDir(appDir)
-	if err != nil {
-		return ""
-	}
-	type versionDir struct {
-		name string
-		mod  time.Time
-	}
-	var vers []versionDir
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		name := e.Name()
-		if strings.EqualFold(name, "current") || isOldBackupDir(name) {
-			continue
-		}
-		var newest time.Time
-		for _, f := range []string{"scoop-install.json", "install.json"} {
-			if fi, err := os.Stat(filepath.Join(appDir, name, f)); err == nil && !fi.IsDir() {
-				if fi.ModTime().After(newest) {
-					newest = fi.ModTime()
-				}
-			}
-		}
-		if newest.IsZero() {
-			continue
-		}
-		vers = append(vers, versionDir{name: name, mod: newest})
-	}
-	if len(vers) == 0 {
-		return ""
-	}
-	slices.SortStableFunc(vers, func(a, b versionDir) int {
-		if c := a.mod.Compare(b.mod); c != 0 {
-			return c
-		}
-		return strings.Compare(a.name, b.name)
-	})
-	return vers[len(vers)-1].name
-}
-
-func isOldBackupDir(name string) bool {
-	lower := strings.ToLower(name)
-	return strings.HasPrefix(lower, "_") && strings.Contains(lower, ".old")
-}
-
-func resolveLink(path string) string {
-	if target, err := os.Readlink(path); err == nil && target != "" {
-		target = strings.TrimPrefix(target, `\\?\`)
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(filepath.Dir(path), target)
-		}
-		return filepath.Clean(target)
-	}
-	if target, err := filepath.EvalSymlinks(path); err == nil {
-		return filepath.Clean(target)
-	}
-	return ""
-}
-
-func sanitaryPath(p string) string {
-	return strings.Map(func(r rune) rune {
-		switch r {
-		case '/', '\\', '?', ':', '*', '<', '>', '|':
-			return -1
-		}
-		return r
-	}, p)
-}
-
 func hasDeprecatedManifest(bucketDir, app string) bool {
 	depDir := filepath.Join(bucketDir, "deprecated")
 	if st, err := os.Stat(depDir); err != nil || !st.IsDir() {
@@ -419,27 +399,51 @@ func hasDeprecatedManifest(bucketDir, app string) bool {
 	return found
 }
 
-func (s *Scoop) findManifestFile(bucket, app string) (string, bool) {
+func (s *Scoop) findManifestFileChecked(bucket, app string) (string, bool, error) {
 	dir := s.BucketDir(bucket)
-	name := sanitaryPath(app) + ".json"
-	for _, cand := range []string{
-		filepath.Join(s.ManifestsDir(bucket), name),
-		filepath.Join(dir, name),
-	} {
-		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
-			return cand, true
+	st, err := os.Stat(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", false, nil
 		}
+		return "", false, err
 	}
-	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
-		return "", false
+	if !st.IsDir() {
+		return "", false, nil
 	}
+	name := sanitaryPath(app) + ".json"
+	modern := filepath.Join(dir, "bucket")
+	if mst, merr := os.Stat(modern); merr == nil && mst.IsDir() {
+		if cand := filepath.Join(modern, name); fileExists(cand) {
+			return cand, true, nil
+		}
+		p, err := findManifestInTree(modern, name, map[string]bool{".git": true})
+		return p, p != "", err
+	} else if merr != nil && !os.IsNotExist(merr) {
+		return "", false, merr
+	}
+	// Legacy layout: manifests live in the bucket root. Prefer the direct file
+	// and avoid treating deprecated/ manifests as active.
+	if cand := filepath.Join(dir, name); fileExists(cand) {
+		return cand, true, nil
+	}
+	p, err := findManifestInTree(dir, name, map[string]bool{".git": true, "deprecated": true})
+	return p, p != "", err
+}
+
+func fileExists(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && !st.IsDir()
+}
+
+func findManifestInTree(root, name string, skip map[string]bool) (string, error) {
 	result := ""
-	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return nil
+			return err
 		}
 		if d.IsDir() {
-			if strings.EqualFold(d.Name(), ".git") {
+			if p != root && skip[strings.ToLower(d.Name())] {
 				return fs.SkipDir
 			}
 			return nil
@@ -450,7 +454,10 @@ func (s *Scoop) findManifestFile(bucket, app string) (string, bool) {
 		}
 		return nil
 	})
-	return result, result != ""
+	if err != nil {
+		return "", err
+	}
+	return result, nil
 }
 
 // --- Version comparison (ported from Scoop's lib/versions.ps1) ---

@@ -46,6 +46,22 @@ func TestUninstallRequiresApp(t *testing.T) {
 	}
 }
 
+func TestHoldCommandsRegistered(t *testing.T) {
+	root := newRootCmd()
+	for _, name := range []string{"hold", "unhold"} {
+		cmd, _, err := root.Find([]string{name})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cmd == nil || cmd.Name() != name {
+			t.Fatalf("%s command not found: %v", name, cmd)
+		}
+		if code := exitCodeOf(cmd.Args(cmd, nil)); code != 2 {
+			t.Errorf("%s with no args: exit code = %d, want 2", name, code)
+		}
+	}
+}
+
 func TestUnknownFlagReturnsExitCode2(t *testing.T) {
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "config.toml")

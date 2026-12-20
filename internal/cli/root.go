@@ -106,6 +106,8 @@ func newRootCmd() *cobra.Command {
   scoop-sp doctor                      检查运行环境
   scoop-sp install nu                  一键安装软件
   scoop-sp uninstall nu                卸载软件
+  scoop-sp hold nu                     锁定软件，阻止自动更新
+  scoop-sp unhold nu                   解除锁定
   scoop-sp status                      查看可更新的软件
   scoop-sp clean all --dry-run         预览清理计划
   scoop-sp manifest add .\mytool.json  添加清单到个人仓库
@@ -133,6 +135,8 @@ func newRootCmd() *cobra.Command {
 		newBucketCmd(),
 		newInstallCmd(),
 		newUninstallCmd(),
+		newHoldCmd(),
+		newUnholdCmd(),
 		newSearchCmd(),
 		newListCmd(),
 		newStatusCmd(),

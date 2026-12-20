@@ -28,27 +28,12 @@ func newUninstallCmd() *cobra.Command {
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c := st.color
-			targets := args
-			if !global {
-				installed := make(map[string]bool)
-				for _, app := range st.sc.InstalledApps() {
-					installed[app] = true
-				}
-				var kept, missing []string
-				for _, app := range args {
-					if installed[app] {
-						kept = append(kept, app)
-					} else {
-						missing = append(missing, app)
-					}
-				}
-				for _, app := range missing {
-					fmt.Fprintf(os.Stderr, "%s %s 未安装，跳过\n", ui.Yellow(c, "!"), app)
-				}
-				if len(kept) == 0 {
-					return fail(2, fmt.Errorf("没有可卸载的软件（未安装: %s）", strings.Join(missing, ", ")))
-				}
-				targets = kept
+			targets, missing := filterInstalledApps(args, global)
+			for _, app := range missing {
+				fmt.Fprintf(os.Stderr, "%s %s 未安装，跳过\n", ui.Yellow(c, "!"), app)
+			}
+			if len(targets) == 0 {
+				return fail(2, fmt.Errorf("没有可卸载的软件（未安装: %s）", strings.Join(missing, ", ")))
 			}
 
 			if !yes && !ui.Confirm(fmt.Sprintf("确认卸载 %s？", strings.Join(targets, ", "))) {

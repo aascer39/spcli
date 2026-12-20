@@ -16,7 +16,7 @@ import (
 )
 
 // Version is overridden at build time via -ldflags "-X ...cli.Version=...".
-var Version = "0.1.4"
+var Version = "0.1.5"
 
 type exitErr struct {
 	code int

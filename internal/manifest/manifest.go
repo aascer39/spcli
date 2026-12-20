@@ -25,6 +25,10 @@ type Meta struct {
 	HasAutoupdate bool
 }
 
+func stripBOM(data []byte) []byte {
+	return bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
+}
+
 // ReadMeta parses display metadata from a manifest file. It decodes only the
 // fields Scoop's UI needs instead of the whole manifest into a map, which is
 // significantly faster when scanning thousands of manifests.
@@ -33,6 +37,7 @@ func ReadMeta(path string) (Meta, error) {
 	if err != nil {
 		return Meta{}, err
 	}
+	data = stripBOM(data)
 	var raw struct {
 		Version     string          `json:"version"`
 		Description string          `json:"description"`

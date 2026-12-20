@@ -1,0 +1,52 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build Windows binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          New-Item -ItemType Directory -Force dist | Out-Null
+          foreach ($arch in @('amd64', 'arm64', '386')) {
+            $env:GOOS = 'windows'
+            $env:GOARCH = $arch
+            $env:CGO_ENABLED = '0'
+            $outDir = "dist/spcli_${version}_windows_${arch}"
+            New-Item -ItemType Directory -Force $outDir | Out-Null
+            go build -trimpath -ldflags "-s -w -X github.com/aascer39/spcli/internal/cli.Version=$version" -o "$outDir/spcli.exe" ./cmd/spcli
+            Compress-Archive -Path "$outDir/spcli.exe", 'LICENSE' -DestinationPath "dist/spcli_${version}_windows_${arch}.zip" -Force
+          }
+          $lines = foreach ($f in Get-ChildItem dist/*.zip) {
+            '{0}  {1}' -f (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower(), $f.Name
+          }
+          Set-Content -Path "dist/spcli_${version}_checksums.txt" -Value $lines -Encoding ascii
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Create GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          $assets = @(Get-ChildItem dist/*.zip | ForEach-Object { $_.FullName })
+          $assets += (Get-Item "dist/spcli_${version}_checksums.txt").FullName
+          gh release create $env:GITHUB_REF_NAME @assets --title "spcli $env:GITHUB_REF_NAME" --generate-notes

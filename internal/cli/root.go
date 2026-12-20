@@ -15,7 +15,8 @@ import (
 	"github.com/aascer39/spcli/internal/ui"
 )
 
-const Version = "0.1.0"
+// Version is overridden at build time via -ldflags "-X ...cli.Version=...".
+var Version = "0.1.0"
 
 type exitErr struct {
 	code int

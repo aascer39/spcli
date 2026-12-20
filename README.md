@@ -15,17 +15,38 @@
 - `doctor`：检查 scoop / git / pwsh / gh / 代理 / bucket / schema 状态
 - `config`：查看和修改配置
 
-## 构建
+## 安装
 
-需要 Go 1.21+（Windows）。
+通过 Scoop 安装（需要已添加个人 bucket）：
 
 ```pwsh
-go build -o bin/spcli.exe ./cmd/spcli
+scoop bucket add aascer https://github.com/aascer39/aascer-bucket.git
+scoop install aascer/spcli
+```
+
+安装后验证：
+
+```pwsh
+spcli version
+spcli doctor
+```
+
+发布包由 GitHub Actions 在推送 `v*` 标签时构建，产物包括
+`spcli_<version>_windows_amd64.zip`、`arm64`、`386` 以及
+`spcli_<version>_checksums.txt`，可在 [Releases](https://github.com/aascer39/spcli/releases) 查看。
+
+## 构建
+
+需要 Go 1.27+（Windows）。
+
+```pwsh
+go build -trimpath -ldflags "-s -w -X github.com/aascer39/spcli/internal/cli.Version=0.1.0" -o bin/spcli.exe ./cmd/spcli
 ```
 
 运行测试：
 
 ```pwsh
+go vet ./...
 go test ./...
 ```
 

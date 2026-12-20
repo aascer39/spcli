@@ -12,6 +12,7 @@
 - `clean`：清理 Scoop 下载缓存与旧版本目录，支持 `--dry-run` 预览
 - `manifest`：校验清单、运行 `checkver -Update` 补全版本与哈希、同步 README 软件表、提交并推送到个人 bucket 仓库；`manifest add --github owner/repo` 可从 GitHub 最新 Release 自动生成清单
 - `bucket`：同步本地仓库 clone 与本机 Scoop bucket
+- `source`（别名 `upstream`）：查看或切换已安装软件的上游 bucket，无需重装
 - `doctor`：检查 scoop / git / pwsh / gh / 代理 / bucket / schema 状态
 - `config`：查看和修改配置
 
@@ -109,6 +110,7 @@ spcli
 ├── bucket
 │   ├── sync [--no-push]
 │   └── status
+├── source [app] [bucket] [--all <bucket>] [--dry-run] [--update] [--yes]
 └── config
     ├── init [--force]
     ├── path
@@ -135,6 +137,10 @@ spcli manifest add --github https://github.com/junegunn/fzf --name fzf
 spcli manifest update --all
 spcli manifest validate
 spcli bucket sync
+spcli source
+spcli source nu
+spcli source nu aascer
+spcli source --all aascer --dry-run
 ```
 
 ## manifest add 流程
@@ -152,6 +158,26 @@ spcli bucket sync
 `--github` 生成的清单会带 `checkver: "github"` 与按架构的 `autoupdate`（URL、含版本号的 `extract_dir` / `bin` 会替换为 `$version`），后续可由 Excavator 自动维护；如果 tag 带自定义前缀（例如 `jq-1.8.2`），会自动生成带 `regex` 的 checkver 对象。目前自动生成支持 `.zip` 和 `.exe`；安装器型 `.exe`（Setup/Installer）会被跳过，遇到 `.msi`、`.7z` 或压缩包内没有 `.exe` 时会报错并提示手动编写清单。
 
 任何一步失败都会回滚本次写入的文件，不会影响仓库其他内容。
+
+## 切换上游 bucket（source）
+
+每个已安装软件的来源记录在 `apps\<app>\current\scoop-install.json`（旧版本可能是 `install.json`）的 `bucket` 字段。`spcli source` 只改这份元数据，不重新安装：
+
+```pwsh
+spcli source                      # 列出所有已安装软件及其上游
+spcli source nu                   # 查看 nu 的上游、元数据路径和提供清单的 bucket
+spcli source nu aascer            # 把 nu 的上游切换到 aascer（参数为目标 bucket）
+spcli source --all aascer         # 批量切换目标 bucket 中有清单的已安装软件
+spcli source nu aascer --update   # 切换后立即 scoop update nu，从新上游更新/重装
+```
+
+行为说明：
+
+- 目标 bucket 必须已存在且包含 `<app>.json`，否则退出码 2。
+- 切换时写入 `bucket` 并删除 `url` 字段（否则 `scoop update` 会优先使用旧 URL），`architecture`、`hold` 等其他字段保持不变。
+- 已经是目标 bucket（且没有 `url`）时为无操作。
+- 缺少安装元数据的软件（如 `scoop` 自身）在列表中显示 `-`，批量切换时跳过。
+- `--dry-run` 只预览；`--all` 默认会请求确认，加 `--yes` 跳过；支持全局 `--json`。
 
 ## 清理范围
 

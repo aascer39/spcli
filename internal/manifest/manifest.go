@@ -12,7 +12,7 @@ import (
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
-// Meta is the small subset of a manifest that spcli displays.
+// Meta is the small subset of a manifest that scoop-sp displays.
 type Meta struct {
 	Name          string
 	Bucket        string

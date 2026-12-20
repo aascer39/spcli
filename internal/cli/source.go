@@ -21,11 +21,11 @@ func newSourceCmd() *cobra.Command {
 		Short:   "查看或切换已安装软件的上游 bucket",
 		Long: `查看或切换已安装软件的上游 bucket（不重装软件）。
 
-  spcli source                     列出已安装软件及其上游 bucket
-  spcli source nu                  查看 nu 的上游与提供它的 bucket
-  spcli source nu aascer           把 nu 的上游切换到 aascer
-  spcli source --all aascer        把目标 bucket 中有的已安装软件全部切换过去
-  spcli source nu aascer --update  切换后立即执行 scoop update nu
+  scoop-sp source                     列出已安装软件及其上游 bucket
+  scoop-sp source nu                  查看 nu 的上游与提供它的 bucket
+  scoop-sp source nu aascer           把 nu 的上游切换到 aascer
+  scoop-sp source --all aascer        把目标 bucket 中有的已安装软件全部切换过去
+  scoop-sp source nu aascer --update  切换后立即执行 scoop update nu
 
 切换只修改 apps\<app>\current\scoop-install.json 中的 bucket 字段（并移除
 url 字段，避免 scoop update 继续使用旧 URL）。下次执行 scoop update <app>
@@ -35,7 +35,7 @@ url 字段，避免 scoop update 继续使用旧 URL）。下次执行 scoop upd
 			switch {
 			case all:
 				if len(args) != 1 {
-					return fail(2, fmt.Errorf("--all 需要且只能指定一个目标 bucket，例如: spcli source --all aascer"))
+					return fail(2, fmt.Errorf("--all 需要且只能指定一个目标 bucket，例如: scoop-sp source --all aascer"))
 				}
 				return runSourceAll(args[0], dryRun, runUpdate, yes)
 			case len(args) == 0:

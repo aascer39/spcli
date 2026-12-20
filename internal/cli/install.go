@@ -177,9 +177,9 @@ func newUpdateCmd() *cobra.Command {
 		Use:   "update [app...]",
 		Short: "更新 Scoop / bucket / 软件",
 		Long: `更新命令：
-  spcli update            更新 Scoop 本身与所有 bucket 清单
-  spcli update --all      更新所有已安装软件
-  spcli update nu uv      更新指定软件`,
+  scoop-sp update            更新 Scoop 本身与所有 bucket 清单
+  scoop-sp update --all      更新所有已安装软件
+  scoop-sp update nu uv      更新指定软件`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			var scoopArgs []string
 			switch {

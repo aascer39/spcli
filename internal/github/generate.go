@@ -133,7 +133,7 @@ func Generate(client *Client, opts GenerateOptions) (*Generated, error) {
 		}
 	}
 
-	tmpDir, err := os.MkdirTemp("", "spcli-github-*")
+	tmpDir, err := os.MkdirTemp("", "scoop-sp-github-*")
 	if err != nil {
 		return nil, err
 	}

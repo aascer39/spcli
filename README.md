@@ -1,8 +1,8 @@
-# spcli
+# scoop-sp
 
-`spcli` 是一个用 Go 编写的 Scoop 辅助命令行工具，封装 `scoop`、`git` 与 GitHub，用来管理个人 bucket（默认 `aascer-bucket`）。
+`scoop-sp` 是一个用 Go 编写的 Scoop 辅助命令行工具，封装 `scoop`、`git` 与 GitHub，用来管理个人 bucket（默认 `aascer-bucket`）。
 
-它不重复实现 Scoop 的功能：安装、清理、版本检查仍然交给 `scoop` 与仓库自带的 `bin/checkver.ps1`，`spcli` 负责统一交互、编排流程、校验结果与同步仓库。
+它不重复实现 Scoop 的功能：安装、清理、版本检查仍然交给 `scoop` 与仓库自带的 `bin/checkver.ps1`，`scoop-sp` 负责统一交互、编排流程、校验结果与同步仓库。
 
 ## 功能
 
@@ -22,26 +22,26 @@
 
 ```pwsh
 scoop bucket add aascer https://github.com/aascer39/aascer-bucket.git
-scoop install aascer/spcli
+scoop install aascer/scoop-sp
 ```
 
 安装后验证：
 
 ```pwsh
-spcli version
-spcli doctor
+scoop-sp version
+scoop-sp doctor
 ```
 
 发布包由 GitHub Actions 在推送 `v*` 标签时构建，产物包括
-`spcli_<version>_windows_amd64.zip`、`arm64`、`386` 以及
-`spcli_<version>_checksums.txt`，可在 [Releases](https://github.com/aascer39/spcli/releases) 查看。
+`scoop-sp_<version>_windows_amd64.zip`、`arm64`、`386` 以及
+`scoop-sp_<version>_checksums.txt`，可在 [Releases](https://github.com/aascer39/spcli/releases) 查看。
 
 ## 构建
 
 需要 Go 1.27+（Windows）。
 
 ```pwsh
-go build -trimpath -ldflags "-s -w -X github.com/aascer39/spcli/internal/cli.Version=0.1.2" -o bin/spcli.exe ./cmd/spcli
+go build -trimpath -ldflags "-s -w -X github.com/aascer39/spcli/internal/cli.Version=0.1.2" -o bin/scoop-sp.exe ./cmd/scoop-sp
 ```
 
 运行测试：
@@ -53,7 +53,7 @@ go test ./...
 
 ## 配置
 
-配置文件默认位于 `%APPDATA%\spcli\config.toml`，可用 `--config` 或环境变量 `SPCLI_CONFIG` 指定。
+配置文件默认位于 `%APPDATA%\scoop-sp\config.toml`（若旧版 `%APPDATA%\spcli\config.toml` 存在且新路径不存在会自动沿用），可用 `--config` 或环境变量 `SCOOP_SP_CONFIG` 指定。
 
 ```toml
 [scoop]
@@ -80,19 +80,19 @@ color = "auto"
 常用配置命令：
 
 ```pwsh
-spcli config init
-spcli config set bucket.local_path D:\Projects\aascer-bucket
-spcli config set network.proxy http://127.0.0.1:7890
-spcli config list
-spcli config get bucket.branch
+scoop-sp config init
+scoop-sp config set bucket.local_path D:\Projects\aascer-bucket
+scoop-sp config set network.proxy http://127.0.0.1:7890
+scoop-sp config list
+scoop-sp config get bucket.branch
 ```
 
-环境变量覆盖：`SPCLI_CONFIG`、`SPCLI_BUCKET_DIR`、`SPCLI_BUCKET_NAME`、`SPCLI_PROXY`。
+环境变量覆盖：`SCOOP_SP_CONFIG`、`SCOOP_SP_BUCKET_DIR`、`SCOOP_SP_BUCKET_NAME`、`SCOOP_SP_PROXY`（兼容旧版 `SPCLI_*`）。
 
 ## 命令
 
 ```text
-spcli
+scoop-sp
 ├── help [command]
 ├── version
 ├── doctor
@@ -124,60 +124,60 @@ spcli
 常用示例：
 
 ```pwsh
-spcli doctor
-spcli install nu
-spcli install aascer/uv --verify
-spcli install .\bucket\trzsz.json
-spcli search nu
-spcli status
-spcli clean all --dry-run
-spcli clean cache --keep 5 --yes
-spcli manifest add .\mytool.json
-spcli manifest add extras/magpie-ai
-spcli manifest add extras/magpie-ai --sync-mode script-only
-spcli manifest add --from-bucket main/uv
-spcli manifest add --github sharkdp/fd
-spcli manifest add --github https://github.com/junegunn/fzf --name fzf
-spcli manifest update --all
-spcli manifest sync --all --check
-spcli manifest sync --all
-spcli manifest track extras/magpie-ai
-spcli manifest track extras/magpie-ai --sync-mode script-only
-spcli manifest validate
-spcli bucket sync
-spcli source
-spcli source nu
-spcli source nu aascer
-spcli source --all aascer --dry-run
+scoop-sp doctor
+scoop-sp install nu
+scoop-sp install aascer/uv --verify
+scoop-sp install .\bucket\trzsz.json
+scoop-sp search nu
+scoop-sp status
+scoop-sp clean all --dry-run
+scoop-sp clean cache --keep 5 --yes
+scoop-sp manifest add .\mytool.json
+scoop-sp manifest add extras/magpie-ai
+scoop-sp manifest add extras/magpie-ai --sync-mode script-only
+scoop-sp manifest add --from-bucket main/uv
+scoop-sp manifest add --github sharkdp/fd
+scoop-sp manifest add --github https://github.com/junegunn/fzf --name fzf
+scoop-sp manifest update --all
+scoop-sp manifest sync --all --check
+scoop-sp manifest sync --all
+scoop-sp manifest track extras/magpie-ai
+scoop-sp manifest track extras/magpie-ai --sync-mode script-only
+scoop-sp manifest validate
+scoop-sp bucket sync
+scoop-sp source
+scoop-sp source nu
+scoop-sp source nu aascer
+scoop-sp source --all aascer --dry-run
 ```
 
 ## 上游同步（manifest add / track / sync）
 
-从上游 bucket 复制清单时，`spcli` 会记录上游仓库、文件路径、原始内容哈希和基线快照到个人 bucket 仓库的 `.spcli/upstream/<app>.json`：
+从上游 bucket 复制清单时，`scoop-sp` 会记录上游仓库、文件路径、原始内容哈希和基线快照到个人 bucket 仓库的 `.spcli/upstream/<app>.json`：
 
 ```pwsh
-spcli manifest add extras/magpie-ai          # 从官方 extras 拉取并记录上游
-spcli manifest add extras/magpie-ai --sync-mode script-only
-spcli manifest add extras/some-app --name someapp --repo owner/repo
-spcli manifest track main/nu                 # 为已有清单补记上游来源
-spcli manifest track extras/magpie-ai --sync-mode script-only
-spcli manifest list --upstream               # 查看跟踪状态与同步模式
+scoop-sp manifest add extras/magpie-ai          # 从官方 extras 拉取并记录上游
+scoop-sp manifest add extras/magpie-ai --sync-mode script-only
+scoop-sp manifest add extras/some-app --name someapp --repo owner/repo
+scoop-sp manifest track main/nu                 # 为已有清单补记上游来源
+scoop-sp manifest track extras/magpie-ai --sync-mode script-only
+scoop-sp manifest list --upstream               # 查看跟踪状态与同步模式
 ```
 
 后续可以检查并同步上游修改：
 
 ```pwsh
-spcli manifest sync --all --check            # 只检查上游是否变化
-spcli manifest sync --all --dry-run          # 预览同步结果
-spcli manifest sync --all                    # 同步全部已跟踪应用
-spcli manifest sync magpie-ai winc           # 同步指定应用
-spcli manifest sync magpie-ai --force        # 忽略冲突，强制采用上游清单
-spcli manifest sync --all --no-push          # 只提交本地，不推送
+scoop-sp manifest sync --all --check            # 只检查上游是否变化
+scoop-sp manifest sync --all --dry-run          # 预览同步结果
+scoop-sp manifest sync --all                    # 同步全部已跟踪应用
+scoop-sp manifest sync magpie-ai winc           # 同步指定应用
+scoop-sp manifest sync magpie-ai --force        # 忽略冲突，强制采用上游清单
+scoop-sp manifest sync --all --no-push          # 只提交本地，不推送
 ```
 
 - 内置官方 bucket 映射：`main`、`extras`、`versions`、`java`、`sysinternals`、`nerd-fonts`；其它 bucket 可通过 `--repo owner/repo` 指定，或从本机已添加 bucket 的 git remote 推断。
 - 上游只修改 `version`、`url`、`hash` 等自动字段时直接采用新清单；本地有自定义字段（例如 `notes`）时保留本地修改；本地与上游同时修改同一非自动字段会报告冲突（退出码 4），默认不覆盖，需人工处理或 `--force`。
-- 同步模式 `full`（默认）：完整同步上游清单；`script-only`：只同步 `pre_install`、`installer`、`shortcuts`、`persist`、`checkver`、`autoupdate` 等安装脚本与元数据，保留本地 `version`、具体 `url`/`hash`。上游仅修改版本字段时不会触发同步，版本由本清单自己的 `checkver`/`autoupdate` 或 `manifest update` 更新。
+- 同步模式 `script-only`（默认）：只同步 `pre_install`、`installer`、`shortcuts`、`persist`、`checkver`、`autoupdate` 等安装脚本与元数据，保留本地 `version`、具体 `url`/`hash`。上游仅修改版本字段时不会触发同步，版本由本清单自己的 `checkver`/`autoupdate` 或 `manifest update` 更新；`full` 会完整同步上游清单。
 - 例如 `magpie-ai` 配置为 `script-only`，安装脚本来自 `ScoopInstaller/Extras`，版本跟踪 Magpie latest 通道。
 - 同步后自动运行 `checkver -Update`、校验清单并同步 README，然后提交推送；默认 commit 信息为 `chore(bucket): sync upstream manifests (<apps>)`。
 - 配合个人 bucket 仓库的 `.github/workflows/upstream-sync.yml` 可每 3 天自动检查上游修改，也支持 `workflow_dispatch` 手动触发。
@@ -200,14 +200,14 @@ spcli manifest sync --all --no-push          # 只提交本地，不推送
 
 ## 切换上游 bucket（source）
 
-每个已安装软件的来源记录在 `apps\<app>\current\scoop-install.json`（旧版本可能是 `install.json`）的 `bucket` 字段。`spcli source` 只改这份元数据，不重新安装：
+每个已安装软件的来源记录在 `apps\<app>\current\scoop-install.json`（旧版本可能是 `install.json`）的 `bucket` 字段。`scoop-sp source` 只改这份元数据，不重新安装：
 
 ```pwsh
-spcli source                      # 列出所有已安装软件及其上游
-spcli source nu                   # 查看 nu 的上游、元数据路径和提供清单的 bucket
-spcli source nu aascer            # 把 nu 的上游切换到 aascer（参数为目标 bucket）
-spcli source --all aascer         # 批量切换目标 bucket 中有清单的已安装软件
-spcli source nu aascer --update   # 切换后立即 scoop update nu，从新上游更新/重装
+scoop-sp source                      # 列出所有已安装软件及其上游
+scoop-sp source nu                   # 查看 nu 的上游、元数据路径和提供清单的 bucket
+scoop-sp source nu aascer            # 把 nu 的上游切换到 aascer（参数为目标 bucket）
+scoop-sp source --all aascer         # 批量切换目标 bucket 中有清单的已安装软件
+scoop-sp source nu aascer --update   # 切换后立即 scoop update nu，从新上游更新/重装
 ```
 
 行为说明：
@@ -240,7 +240,7 @@ spcli source nu aascer --update   # 切换后立即 scoop update nu，从新上�
 
 ```text
 spcli/
-├── cmd/spcli/main.go          # 入口
+├── cmd/scoop-sp/main.go          # 入口
 ├── internal/
 │   ├── cli/                   # cobra 命令
 │   ├── config/                # 配置加载与保存

@@ -59,16 +59,34 @@ func Default() *Config {
 	}
 }
 
-// Path returns the config file path, honouring SPCLI_CONFIG.
+func firstEnv(names ...string) string {
+	for _, name := range names {
+		if v := os.Getenv(name); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// Path returns the config file path, honouring SCOOP_SP_CONFIG (legacy
+// SPCLI_CONFIG is accepted). If the new default does not exist but the legacy
+// config does, the legacy file is used so existing installations keep working.
 func Path() string {
-	if p := os.Getenv("SPCLI_CONFIG"); p != "" {
+	if p := firstEnv("SCOOP_SP_CONFIG", "SPCLI_CONFIG"); p != "" {
 		return p
 	}
 	dir, err := os.UserConfigDir()
 	if err != nil {
 		dir = "."
 	}
-	return filepath.Join(dir, "spcli", "config.toml")
+	path := filepath.Join(dir, "scoop-sp", "config.toml")
+	if _, err := os.Stat(path); err != nil {
+		legacy := filepath.Join(dir, "spcli", "config.toml")
+		if _, lerr := os.Stat(legacy); lerr == nil {
+			return legacy
+		}
+	}
+	return path
 }
 
 // Load reads the config file on top of defaults. A missing file is not an error.
@@ -93,13 +111,13 @@ func Load(path string) (*Config, error) {
 }
 
 func applyEnv(cfg *Config) {
-	if v := os.Getenv("SPCLI_BUCKET_DIR"); v != "" {
+	if v := firstEnv("SCOOP_SP_BUCKET_DIR", "SPCLI_BUCKET_DIR"); v != "" {
 		cfg.Bucket.LocalPath = v
 	}
-	if v := os.Getenv("SPCLI_BUCKET_NAME"); v != "" {
+	if v := firstEnv("SCOOP_SP_BUCKET_NAME", "SPCLI_BUCKET_NAME"); v != "" {
 		cfg.Bucket.Name = v
 	}
-	if v := os.Getenv("SPCLI_PROXY"); v != "" {
+	if v := firstEnv("SCOOP_SP_PROXY", "SPCLI_PROXY"); v != "" {
 		cfg.Network.Proxy = v
 	}
 }

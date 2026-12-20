@@ -20,8 +20,8 @@ func configFilePath() string {
 func newConfigCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "config",
-		Short: "查看和修改 spcli 配置",
-		Long:  "查看或修改 spcli 的配置文件。配置文件默认位于 " + config.Path() + "。",
+		Short: "查看和修改 scoop-sp 配置",
+		Long:  "查看或修改 scoop-sp 的配置文件。配置文件默认位于 " + config.Path() + "。",
 	}
 
 	var force bool

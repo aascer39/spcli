@@ -90,11 +90,11 @@ func wrapUsageErrors(cmd *cobra.Command) {
 
 func newRootCmd() *cobra.Command {
 	root := &cobra.Command{
-		Use:           "spcli",
+		Use:           "scoop-sp",
 		Short:         "Scoop 个人 bucket 管理工具",
 		SilenceUsage:  true,
 		SilenceErrors: true,
-		Long: `spcli 是一个封装 Scoop、git 与 GitHub 的命令行工具。
+		Long: `scoop-sp 是一个封装 Scoop、git 与 GitHub 的命令行工具。
 
 它负责：
   - 一键安装软件、查看过期软件与更新
@@ -103,19 +103,19 @@ func newRootCmd() *cobra.Command {
   - 同步个人 bucket 仓库与本机 Scoop
 
 常用示例：
-  spcli doctor                      检查运行环境
-  spcli install nu                  一键安装软件
-  spcli status                      查看可更新的软件
-  spcli clean all --dry-run         预览清理计划
-  spcli manifest add .\mytool.json  添加清单到个人仓库
-  spcli manifest add --github owner/repo  从 GitHub Release 自动生成清单
-  spcli manifest add extras/magpie-ai     从上游 bucket 拉取清单并跟踪
-  spcli manifest sync --all         同步上游清单修改
-  spcli source                      查看已安装软件的上游 bucket
-  spcli source nu aascer            切换 nu 的上游 bucket
-  spcli bucket sync                 同步仓库与本机 bucket
+  scoop-sp doctor                      检查运行环境
+  scoop-sp install nu                  一键安装软件
+  scoop-sp status                      查看可更新的软件
+  scoop-sp clean all --dry-run         预览清理计划
+  scoop-sp manifest add .\mytool.json  添加清单到个人仓库
+  scoop-sp manifest add --github owner/repo  从 GitHub Release 自动生成清单
+  scoop-sp manifest add extras/magpie-ai     从上游 bucket 拉取清单并跟踪
+  scoop-sp manifest sync --all         同步上游清单修改
+  scoop-sp source                      查看已安装软件的上游 bucket
+  scoop-sp source nu aascer            切换 nu 的上游 bucket
+  scoop-sp bucket sync                 同步仓库与本机 bucket
 
-使用 "spcli help <命令>" 查看某个命令的详细用法。`,
+使用 "scoop-sp help <命令>" 查看某个命令的详细用法。`,
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 			return initState()
 		},
@@ -190,13 +190,13 @@ func initState() error {
 func newVersionCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "version",
-		Short: "显示 spcli 版本",
+		Short: "显示 scoop-sp 版本",
 		Run: func(cmd *cobra.Command, args []string) {
 			if st.jsonOut {
 				_ = ui.JSON(os.Stdout, map[string]string{"version": Version})
 				return
 			}
-			fmt.Printf("spcli %s\n", Version)
+			fmt.Printf("scoop-sp %s\n", Version)
 		},
 	}
 }

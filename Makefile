@@ -1,7 +1,7 @@
 .PHONY: build test vet fmt clean
 
 build:
-	go build -o bin/spcli.exe ./cmd/spcli
+	go build -o bin/scoop-sp.exe ./cmd/scoop-sp
 
 test:
 	go test ./...

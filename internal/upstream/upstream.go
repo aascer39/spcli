@@ -32,18 +32,20 @@ const (
 	// SyncModeScriptOnly syncs installation logic and other manifest fields
 	// while preserving local version/url/hash values.
 	SyncModeScriptOnly = "script-only"
+	// DefaultSyncMode is used when metadata does not specify a sync mode.
+	DefaultSyncMode = SyncModeScriptOnly
 )
 
 // NormalizeSyncMode validates a sync mode and returns the stored form.
-// The default full mode is stored as an empty string.
+// An empty mode means DefaultSyncMode (script-only).
 func NormalizeSyncMode(mode string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "", SyncModeFull:
-		return "", nil
-	case SyncModeScriptOnly:
-		return SyncModeScriptOnly, nil
+	case "", DefaultSyncMode:
+		return DefaultSyncMode, nil
+	case SyncModeFull:
+		return SyncModeFull, nil
 	default:
-		return "", fmt.Errorf("不支持的同步模式: %q（可选 full 或 script-only）", mode)
+		return "", fmt.Errorf("不支持的同步模式: %q（可选 script-only 或 full）", mode)
 	}
 }
 
@@ -240,6 +242,7 @@ func NewSource(bucket string, ref github.RepoRef, branch, path string, raw []byt
 		Path:           path,
 		UpstreamSHA256: Hash(raw),
 		SyncedAt:       Now(),
+		SyncMode:       DefaultSyncMode,
 		Baseline:       append(json.RawMessage(nil), raw...),
 	}
 }

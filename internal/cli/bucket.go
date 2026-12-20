@@ -124,7 +124,7 @@ func newBucketCmd() *cobra.Command {
 					if rh == st.repo.Head() {
 						fmt.Printf("%-18s %s %s\n", "远端 HEAD:", rh, ui.Green(c, "(同步)"))
 					} else {
-						fmt.Printf("%-18s %s %s\n", "远端 HEAD:", rh, ui.Yellow(c, "(不一致，可执行 spcli bucket sync)"))
+						fmt.Printf("%-18s %s %s\n", "远端 HEAD:", rh, ui.Yellow(c, "(不一致，可执行 scoop-sp bucket sync)"))
 					}
 				}
 				if dirty, _ := info["dirty"].(bool); dirty {
@@ -134,7 +134,7 @@ func newBucketCmd() *cobra.Command {
 				}
 				line("仓库清单数", info["clone_manifests"])
 			} else {
-				line("本地仓库", ui.Red(c, "不存在（执行 spcli bucket sync 克隆）"))
+				line("本地仓库", ui.Red(c, "不存在（执行 scoop-sp bucket sync 克隆）"))
 			}
 			if st.sc.HasBucket(personal) {
 				line("Scoop bucket", fmt.Sprintf("已注册（%d 个清单，HEAD %v）", info["scoop_manifests"], info["scoop_head"]))

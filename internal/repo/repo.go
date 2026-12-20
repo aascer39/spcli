@@ -158,9 +158,9 @@ type Lock struct {
 	path string
 }
 
-// AcquireLock prevents concurrent mutating spcli runs.
+// AcquireLock prevents concurrent mutating scoop-sp runs.
 func AcquireLock() (*Lock, error) {
-	path := filepath.Join(os.TempDir(), "spcli.lock")
+	path := filepath.Join(os.TempDir(), "scoop-sp.lock")
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
 		if os.IsExist(err) {
@@ -168,10 +168,10 @@ func AcquireLock() (*Lock, error) {
 			pid := strings.TrimSpace(string(data))
 			if pid != "" {
 				if _, statErr := os.Stat(filepath.Join("/proc", pid)); statErr == nil {
-					return nil, fmt.Errorf("另一个 spcli 正在运行（pid %s）", pid)
+					return nil, fmt.Errorf("另一个 scoop-sp 正在运行（pid %s）", pid)
 				}
 			}
-			return nil, fmt.Errorf("另一个 spcli 正在运行（如确认没有，请删除 %s）", path)
+			return nil, fmt.Errorf("另一个 scoop-sp 正在运行（如确认没有，请删除 %s）", path)
 		}
 		return nil, err
 	}

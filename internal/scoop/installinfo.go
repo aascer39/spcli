@@ -128,7 +128,7 @@ func (s *Scoop) SetInstallBucket(app, bucket string) (old InstallInfo, changed b
 		return old, false, err
 	}
 	data = append(data, '\n')
-	tmp := old.Path + ".spcli.tmp"
+	tmp := old.Path + ".scoop-sp.tmp"
 	if err := os.WriteFile(tmp, data, 0o644); err != nil {
 		return old, false, err
 	}

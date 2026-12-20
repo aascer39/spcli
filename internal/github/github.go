@@ -1,5 +1,5 @@
 // Package github provides a small GitHub Releases client used by
-// `spcli manifest add --github`.
+// `scoop-sp manifest add --github`.
 package github
 
 import (
@@ -19,7 +19,7 @@ import (
 	"github.com/aascer39/spcli/internal/execx"
 )
 
-// ErrUnsupported marks release layouts that spcli cannot turn into a manifest
+// ErrUnsupported marks release layouts that scoop-sp cannot turn into a manifest
 // automatically (for example an archive without a Windows executable).
 var ErrUnsupported = errors.New("不支持的 GitHub Release 资产")
 
@@ -78,7 +78,7 @@ type License struct {
 	Name   string `json:"name"`
 }
 
-// RepoInfo is the subset of GET /repos/{owner}/{repo} used by spcli.
+// RepoInfo is the subset of GET /repos/{owner}/{repo} used by scoop-sp.
 type RepoInfo struct {
 	Name        string   `json:"name"`
 	FullName    string   `json:"full_name"`
@@ -96,7 +96,7 @@ type Asset struct {
 	Digest             string `json:"digest"`
 }
 
-// Release is the subset of GET /repos/{owner}/{repo}/releases/latest used by spcli.
+// Release is the subset of GET /repos/{owner}/{repo}/releases/latest used by scoop-sp.
 type Release struct {
 	TagName    string  `json:"tag_name"`
 	Name       string  `json:"name"`
@@ -185,7 +185,7 @@ func (c *Client) httpGet(path string, v any) error {
 	if err != nil {
 		return err
 	}
-	req.Header.Set("User-Agent", "spcli")
+	req.Header.Set("User-Agent", "scoop-sp")
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	if tok := githubToken(); tok != "" {
@@ -261,7 +261,7 @@ func (c *Client) DownloadToFile(rawURL, dest string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("User-Agent", "spcli")
+	req.Header.Set("User-Agent", "scoop-sp")
 	if tok := githubToken(); tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}

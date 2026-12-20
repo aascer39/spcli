@@ -37,7 +37,7 @@ func fetchRawFile(baseURL, proxy string, ref RepoRef, branch, path string) ([]by
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "spcli")
+	req.Header.Set("User-Agent", "scoop-sp")
 	if tok := githubToken(); tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}

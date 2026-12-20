@@ -95,10 +95,10 @@ func newManifestTrackCmd() *cobra.Command {
 		Short: "为已有清单记录上游 bucket 来源，纳入同步跟踪",
 		Long: `为个人 bucket 中已经存在的清单记录上游来源。
 
-记录后 spcli manifest sync 会定期检查上游清单是否修改：
-  spcli manifest track extras/magpie-ai
-  spcli manifest track extras/magpie-ai --sync-mode script-only
-  spcli manifest track extras/some-app --repo owner/scoop-bucket --name someapp`,
+记录后 scoop-sp manifest sync 会定期检查上游清单是否修改：
+  scoop-sp manifest track extras/magpie-ai
+  scoop-sp manifest track extras/magpie-ai --sync-mode script-only
+  scoop-sp manifest track extras/some-app --repo owner/scoop-bucket --name someapp`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			bucket, app, ok := parseBucketApp(args[0])
@@ -139,7 +139,7 @@ func newManifestTrackCmd() *cobra.Command {
 			if _, exists, err := upstream.Load(st.repo.Dir, localName); err != nil {
 				return fail(5, err)
 			} else if exists {
-				return fail(4, fmt.Errorf("%s 已有上游跟踪记录，如需同步请执行 spcli manifest sync %s", localName, localName))
+				return fail(4, fmt.Errorf("%s 已有上游跟踪记录，如需同步请执行 scoop-sp manifest sync %s", localName, localName))
 			}
 			if err := upstream.Save(st.repo.Dir, localName, src); err != nil {
 				return fail(5, err)
@@ -167,7 +167,7 @@ func newManifestTrackCmd() *cobra.Command {
 	cmd.Flags().StringVar(&repoOverride, "repo", "", "上游 bucket 对应的 GitHub 仓库（owner/repo）")
 	cmd.Flags().StringVar(&refOverride, "ref", "", "上游仓库分支/引用（默认 HEAD）")
 	cmd.Flags().StringVar(&name, "name", "", "个人 bucket 中的软件名（默认与上游一致）")
-	cmd.Flags().StringVar(&syncMode, "sync-mode", "", "上游同步模式：full（默认）或 script-only（仅同步安装脚本，保留本地版本/URL/哈希）")
+	cmd.Flags().StringVar(&syncMode, "sync-mode", "", "上游同步模式：script-only（默认，仅同步安装脚本，保留本地版本/URL/哈希）或 full（完整同步）")
 	cmd.Flags().BoolVar(&noPush, "no-push", false, "只提交到本地，不推送远端")
 	return cmd
 }
@@ -185,17 +185,17 @@ func newManifestSyncCmd() *cobra.Command {
 		Short: "同步已跟踪上游 bucket 的清单修改",
 		Long: `检查已记录上游来源的清单，并在上游清单变化时同步到个人 bucket。
 
-  spcli manifest sync --check              只检查，不修改
-  spcli manifest sync --all                同步所有已跟踪应用
-  spcli manifest sync magpie-ai winc       同步指定应用
-  spcli manifest sync --all --dry-run      预览同步结果
-  spcli manifest sync magpie-ai --force    忽略本地冲突，强制采用上游清单
+  scoop-sp manifest sync --check              只检查，不修改
+  scoop-sp manifest sync --all                同步所有已跟踪应用
+  scoop-sp manifest sync magpie-ai winc       同步指定应用
+  scoop-sp manifest sync --all --dry-run      预览同步结果
+  scoop-sp manifest sync magpie-ai --force    忽略本地冲突，强制采用上游清单
 
 上游只修改版本/URL/哈希时直接采用新清单；本地有自定义字段时保留本地修改，
 若上游同时修改了同一非自动字段则报告冲突，默认不覆盖。
 
-syncMode=script-only 的应用只同步安装脚本等非版本字段，保留本地版本/URL/哈希，
-上游仅修改版本字段时不会触发同步。`,
+syncMode=script-only（默认）的应用只同步安装脚本等非版本字段，保留本地版本/URL/哈希，
+上游仅修改版本字段时不会触发同步；使用 --sync-mode full 可完整同步上游清单。`,
 		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) == 0 && !all {
@@ -227,7 +227,7 @@ syncMode=script-only 的应用只同步安装脚本等非版本字段，保留�
 				targets = args
 				for _, app := range targets {
 					if _, ok := tracked[app]; !ok {
-						return fail(4, fmt.Errorf("%s 未被上游跟踪，请先执行 spcli manifest add <bucket>/<app> 或 spcli manifest track <bucket>/<app>", app))
+						return fail(4, fmt.Errorf("%s 未被上游跟踪，请先执行 scoop-sp manifest add <bucket>/<app> 或 scoop-sp manifest track <bucket>/<app>", app))
 					}
 				}
 			}

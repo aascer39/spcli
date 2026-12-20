@@ -27,7 +27,7 @@ func TestSaveLoadAndLoadAll(t *testing.T) {
 	repoDir := t.TempDir()
 	raw := []byte(`{"version":"1.0","description":"demo"}`)
 	src := NewSource("extras", mustRef(t, "ScoopInstaller/Extras"), "", "bucket/demo.json", raw)
-	if src.Ref != DefaultRef || src.UpstreamSHA256 != Hash(raw) || src.SyncedAt == "" {
+	if src.Ref != DefaultRef || src.UpstreamSHA256 != Hash(raw) || src.SyncedAt == "" || src.SyncMode != DefaultSyncMode {
 		t.Fatalf("unexpected source: %+v", src)
 	}
 	if err := Save(repoDir, "demo", src); err != nil {
@@ -173,7 +173,7 @@ func TestMergeKeepsLocalVersionWhenUpstreamUnchanged(t *testing.T) {
 }
 
 func TestNormalizeSyncMode(t *testing.T) {
-	cases := map[string]string{"": "", "full": "", "FULL": "", "script-only": SyncModeScriptOnly, " Script-Only ": SyncModeScriptOnly}
+	cases := map[string]string{"": SyncModeScriptOnly, "full": SyncModeFull, "FULL": SyncModeFull, "script-only": SyncModeScriptOnly, " Script-Only ": SyncModeScriptOnly}
 	for in, want := range cases {
 		got, err := NormalizeSyncMode(in)
 		if err != nil || got != want {
@@ -189,7 +189,7 @@ func TestSourceSaveLoadSyncMode(t *testing.T) {
 	repoDir := t.TempDir()
 	raw := []byte(`{"version":"1.0","description":"demo"}`)
 	src := NewSource("extras", mustRef(t, "ScoopInstaller/Extras"), "", "bucket/demo.json", raw)
-	src.SyncMode = SyncModeScriptOnly
+	src.SyncMode = SyncModeFull
 	if err := Save(repoDir, "demo", src); err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +197,7 @@ func TestSourceSaveLoadSyncMode(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("Load: ok=%v err=%v", ok, err)
 	}
-	if got.SyncMode != SyncModeScriptOnly {
+	if got.SyncMode != SyncModeFull {
 		t.Errorf("SyncMode = %q", got.SyncMode)
 	}
 }

@@ -1,7 +1,6 @@
 package config
 
 import (
-	"os"
 	"path/filepath"
 	"testing"
 )
@@ -47,8 +46,8 @@ func TestLoadMissingFileUsesDefaults(t *testing.T) {
 }
 
 func TestEnvOverrides(t *testing.T) {
-	t.Setenv("SPCLI_BUCKET_DIR", `D:\override`)
-	t.Setenv("SPCLI_PROXY", "http://127.0.0.1:1080")
+	t.Setenv("SCOOP_SP_BUCKET_DIR", `D:\override`)
+	t.Setenv("SCOOP_SP_PROXY", "http://127.0.0.1:1080")
 	cfg, err := Load(filepath.Join(t.TempDir(), "missing.toml"))
 	if err != nil {
 		t.Fatal(err)
@@ -82,9 +81,16 @@ func TestGetSet(t *testing.T) {
 }
 
 func TestPathEnv(t *testing.T) {
-	t.Setenv("SPCLI_CONFIG", `D:\custom\config.toml`)
+	t.Setenv("SCOOP_SP_CONFIG", `D:\custom\config.toml`)
 	if got := Path(); got != `D:\custom\config.toml` {
 		t.Errorf("Path() = %q", got)
 	}
-	os.Unsetenv("SPCLI_CONFIG")
+}
+
+func TestPathEnvLegacy(t *testing.T) {
+	t.Setenv("SCOOP_SP_CONFIG", "")
+	t.Setenv("SPCLI_CONFIG", `D:\legacy\config.toml`)
+	if got := Path(); got != `D:\legacy\config.toml` {
+		t.Errorf("Path() = %q", got)
+	}
 }

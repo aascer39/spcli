@@ -90,7 +90,7 @@ func newDoctorCmd() *cobra.Command {
 				}
 				report(true, "repo", fmt.Sprintf("%s（分支 %s，%s）", st.repo.Dir, st.repo.CurrentBranch(), state), "")
 			} else {
-				report(false, "repo", fmt.Sprintf("本地仓库不存在: %s", st.repo.Dir), "spcli bucket sync")
+				report(false, "repo", fmt.Sprintf("本地仓库不存在: %s", st.repo.Dir), "scoop-sp bucket sync")
 			}
 
 			// schema

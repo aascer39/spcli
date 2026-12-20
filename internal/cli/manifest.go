@@ -95,14 +95,14 @@ func newManifestAddCmd() *cobra.Command {
 → 运行 checkver -Update 补全版本/哈希 → 同步 README 软件表 → 提交并推送。
 
 可以从上游 bucket 复制清单（自动记录上游跟踪信息，后续可用 manifest sync 检查更新）：
-  spcli manifest add extras/magpie-ai
-  spcli manifest add extras/magpie-ai --sync-mode script-only
-  spcli manifest add --from-bucket main/uv
-  spcli manifest add extras/some-app --name someapp --repo owner/repo
+  scoop-sp manifest add extras/magpie-ai
+  scoop-sp manifest add extras/magpie-ai --sync-mode script-only
+  scoop-sp manifest add --from-bucket main/uv
+  scoop-sp manifest add extras/some-app --name someapp --repo owner/repo
 
 也可以直接从 GitHub 仓库的最新 Release 生成清单：
-  spcli manifest add --github BurntSushi/ripgrep
-  spcli manifest add --github https://github.com/junegunn/fzf --name fzf`,
+  scoop-sp manifest add --github BurntSushi/ripgrep
+  scoop-sp manifest add --github https://github.com/junegunn/fzf --name fzf`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if fromBucket == "" && githubRepo == "" && len(args) == 1 {
@@ -220,7 +220,7 @@ func newManifestAddCmd() *cobra.Command {
 			relPath := filepath.ToSlash(filepath.Join("bucket", defaultName+".json"))
 			dest := filepath.Join(bucketDir, defaultName+".json")
 			if _, err := os.Stat(dest); err == nil {
-				return fail(4, fmt.Errorf("bucket/%s.json 已存在，如需更新请执行 spcli manifest update %s", defaultName, defaultName))
+				return fail(4, fmt.Errorf("bucket/%s.json 已存在，如需更新请执行 scoop-sp manifest update %s", defaultName, defaultName))
 			}
 			if err := os.WriteFile(dest, data, 0o644); err != nil {
 				return fail(5, err)
@@ -330,7 +330,7 @@ func newManifestAddCmd() *cobra.Command {
 	cmd.Flags().StringVar(&name, "name", "", "指定软件名（默认取文件名或仓库名）")
 	cmd.Flags().StringVar(&repoOverride, "repo", "", "上游 bucket 对应的 GitHub 仓库（owner/repo），用于非内置 bucket")
 	cmd.Flags().StringVar(&refOverride, "ref", "", "上游仓库分支/引用（默认 HEAD，跟随默认分支）")
-	cmd.Flags().StringVar(&syncMode, "sync-mode", "", "上游同步模式：full（默认）或 script-only（仅同步安装脚本，保留本地版本/URL/哈希）")
+	cmd.Flags().StringVar(&syncMode, "sync-mode", "", "上游同步模式：script-only（默认，仅同步安装脚本，保留本地版本/URL/哈希）或 full（完整同步）")
 	cmd.Flags().BoolVar(&noTrack, "no-track", false, "从上游 bucket 复制时不记录上游跟踪信息")
 	cmd.Flags().BoolVar(&noPush, "no-push", false, "只提交到本地，不推送远端")
 	cmd.Flags().BoolVar(&verify, "verify", false, "推送前本地试装验证")
@@ -537,7 +537,7 @@ func newManifestListCmd() *cobra.Command {
 						up = s.Bucket + " (" + s.Repo + "/" + s.Path + ")"
 						mode = s.SyncMode
 						if mode == "" {
-							mode = upstream.SyncModeFull
+							mode = upstream.DefaultSyncMode
 						}
 						if s.SyncedAt != "" {
 							synced = s.SyncedAt

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/aascer39/spcli/internal/execx"
+	"github.com/aascer39/spcli/internal/github"
 	"github.com/aascer39/spcli/internal/manifest"
 	"github.com/aascer39/spcli/internal/repo"
 	"github.com/aascer39/spcli/internal/ui"
@@ -79,7 +81,7 @@ func fetchURL(raw string) ([]byte, error) {
 }
 
 func newManifestAddCmd() *cobra.Command {
-	var fromBucket, name string
+	var fromBucket, githubRepo, name string
 	var noPush, verify bool
 	cmd := &cobra.Command{
 		Use:   "add <manifest.json|url>",
@@ -90,14 +92,28 @@ func newManifestAddCmd() *cobra.Command {
 → 运行 checkver -Update 补全版本/哈希 → 同步 README 软件表 → 提交并推送。
 
 也可以使用 --from-bucket 从其他 bucket 复制清单：
-  spcli manifest add --from-bucket main/uv`,
+  spcli manifest add --from-bucket main/uv
+
+也可以直接从 GitHub 仓库的最新 Release 生成清单：
+  spcli manifest add --github BurntSushi/ripgrep
+  spcli manifest add --github https://github.com/junegunn/fzf --name fzf`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if fromBucket == "" && len(args) == 0 {
-				return fail(2, fmt.Errorf("请提供清单文件/URL，或使用 --from-bucket <bucket/app>"))
+			sources := 0
+			if len(args) > 0 {
+				sources++
 			}
-			if fromBucket != "" && len(args) > 0 {
-				return fail(2, fmt.Errorf("清单来源只能二选一：位置参数或 --from-bucket"))
+			if fromBucket != "" {
+				sources++
+			}
+			if githubRepo != "" {
+				sources++
+			}
+			if sources == 0 {
+				return fail(2, fmt.Errorf("请提供清单文件/URL，或使用 --from-bucket <bucket/app> 或 --github <owner/repo>"))
+			}
+			if sources > 1 {
+				return fail(2, fmt.Errorf("清单来源只能三选一：位置参数、--from-bucket、--github"))
 			}
 
 			lock, err := repo.AcquireLock()
@@ -119,7 +135,28 @@ func newManifestAddCmd() *cobra.Command {
 
 			var data []byte
 			var defaultName string
-			if fromBucket != "" {
+			if githubRepo != "" {
+				ref, perr := github.ParseRepoRef(githubRepo)
+				if perr != nil {
+					return fail(2, perr)
+				}
+				client := github.NewClient(st.runner, st.cfg.Github.UseGH, ref, st.runner.Proxy)
+				gen, gerr := github.Generate(client, github.GenerateOptions{
+					AppName: name,
+					Progress: func(msg string) {
+						fmt.Println(msg)
+					},
+				})
+				if gerr != nil {
+					if errors.Is(gerr, github.ErrUnsupported) {
+						return fail(4, fmt.Errorf("从 GitHub 生成清单失败: %w", gerr))
+					}
+					return fail(5, fmt.Errorf("从 GitHub 生成清单失败: %w", gerr))
+				}
+				data = gen.Data
+				defaultName = gen.Name
+				fmt.Printf("已生成清单: %s %s（%d 个架构）\n", gen.Name, gen.Version, len(gen.Assets))
+			} else if fromBucket != "" {
 				parts := strings.SplitN(fromBucket, "/", 2)
 				if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 					return fail(2, fmt.Errorf("--from-bucket 格式应为 <bucket>/<app>"))
@@ -252,7 +289,8 @@ func newManifestAddCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&fromBucket, "from-bucket", "", "从其他 bucket 复制清单，格式 <bucket>/<app>")
-	cmd.Flags().StringVar(&name, "name", "", "指定软件名（默认取文件名）")
+	cmd.Flags().StringVar(&githubRepo, "github", "", "从 GitHub 仓库最新 Release 自动生成清单，格式 owner/repo 或仓库 URL")
+	cmd.Flags().StringVar(&name, "name", "", "指定软件名（默认取文件名或仓库名）")
 	cmd.Flags().BoolVar(&noPush, "no-push", false, "只提交到本地，不推送远端")
 	cmd.Flags().BoolVar(&verify, "verify", false, "推送前本地试装验证")
 	return cmd

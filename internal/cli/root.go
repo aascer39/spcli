@@ -85,6 +85,7 @@ func newRootCmd() *cobra.Command {
   spcli status                      查看可更新的软件
   spcli clean all --dry-run         预览清理计划
   spcli manifest add .\mytool.json  添加清单到个人仓库
+  spcli manifest add --github owner/repo  从 GitHub Release 自动生成清单
   spcli bucket sync                 同步仓库与本机 bucket
 
 使用 "spcli help <命令>" 查看某个命令的详细用法。`,

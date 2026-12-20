@@ -10,7 +10,7 @@
 - `install`：一键安装软件（优先个人 bucket，支持 `bucket/app`、本地清单路径、URL）
 - `search` / `list` / `status` / `update`：搜索、已安装列表、过期检查与更新
 - `clean`：清理 Scoop 下载缓存与旧版本目录，支持 `--dry-run` 预览
-- `manifest`：校验清单、运行 `checkver -Update` 补全版本与哈希、同步 README 软件表、提交并推送到个人 bucket 仓库
+- `manifest`：校验清单、运行 `checkver -Update` 补全版本与哈希、同步 README 软件表、提交并推送到个人 bucket 仓库；`manifest add --github owner/repo` 可从 GitHub 最新 Release 自动生成清单
 - `bucket`：同步本地仓库 clone 与本机 Scoop bucket
 - `doctor`：检查 scoop / git / pwsh / gh / 代理 / bucket / schema 状态
 - `config`：查看和修改配置
@@ -102,7 +102,7 @@ spcli
 ├── update [app...] [--all]
 ├── clean [cache|apps|all] [--dry-run] [--yes] [--keep N]
 ├── manifest
-│   ├── add <manifest.json|url> [--from-bucket <bucket>/<app>] [--name N] [--no-push] [--verify]
+│   ├── add <manifest.json|url> [--from-bucket <bucket>/<app>] [--github <owner/repo>] [--name N] [--no-push] [--verify]
 │   ├── update [app...] [--all] [--no-push]
 │   ├── validate [app...]
 │   └── list
@@ -130,6 +130,8 @@ spcli clean all --dry-run
 spcli clean cache --keep 5 --yes
 spcli manifest add .\mytool.json
 spcli manifest add --from-bucket main/uv
+spcli manifest add --github sharkdp/fd
+spcli manifest add --github https://github.com/junegunn/fzf --name fzf
 spcli manifest update --all
 spcli manifest validate
 spcli bucket sync
@@ -138,12 +140,16 @@ spcli bucket sync
 ## manifest add 流程
 
 1. 加锁并拉取本地 bucket 仓库（工作区不干净会中止）。
-2. 读取清单（本地文件 / URL / `--from-bucket` 复制），校验软件名。
+2. 读取或生成清单：
+   - 本地文件 / URL / `--from-bucket` 复制；
+   - `--github owner/repo`：读取最新 Release，自动选择 Windows `.zip` / `.exe` 资产，识别 `64bit` / `32bit` / `arm64`、`extract_dir` 与主程序 `bin`，并计算 SHA256。
 3. 写入 `bucket/<name>.json`，做结构校验与 Scoop `schema.json` 校验。
 4. 运行 `pwsh .\bin\checkver.ps1 -App <name> -Update` 补全最新版本、下载地址与哈希。
 5. 更新 README 中 `<!-- apps:start -->` 与 `<!-- apps:end -->` 之间的软件表。
 6. 可选 `--verify` 本地试装。
 7. `git add`、`git commit -m "feat(bucket): add <name>"`、推送到配置的分支；推送后执行 `scoop update` 同步本机 bucket。
+
+`--github` 生成的清单会带 `checkver: "github"` 与按架构的 `autoupdate`（URL、含版本号的 `extract_dir` / `bin` 会替换为 `$version`），后续可由 Excavator 自动维护。目前自动生成支持 `.zip` 和 `.exe`；遇到 `.msi`、`.7z` 或压缩包内没有 `.exe` 时会报错并提示手动编写清单。
 
 任何一步失败都会回滚本次写入的文件，不会影响仓库其他内容。
 

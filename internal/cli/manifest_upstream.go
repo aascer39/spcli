@@ -264,8 +264,10 @@ func newManifestSyncCmd() *cobra.Command {
 					return fail(5, err)
 				} else {
 					fmt.Printf("%s 已同步 %d 个清单并推送\n", ui.Green(st.color, "✓"), len(synced))
-					if err := st.runner.Stream("scoop", "update"); err != nil {
-						fmt.Fprintf(os.Stderr, "  %s scoop update 失败（稍后可手动执行）: %v\n", ui.Yellow(st.color, "!"), err)
+					if _, ok := st.runner.LookPath("scoop"); ok {
+						if err := st.runner.Stream("scoop", "update"); err != nil {
+							fmt.Fprintf(os.Stderr, "  %s scoop update 失败（稍后可手动执行）: %v\n", ui.Yellow(st.color, "!"), err)
+						}
 					}
 				}
 			}

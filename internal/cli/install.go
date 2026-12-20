@@ -103,11 +103,25 @@ func newInstallCmd() *cobra.Command {
 
 func newSearchCmd() *cobra.Command {
 	var bucket string
+	var official bool
 	cmd := &cobra.Command{
-		Use:   "search <keyword>",
-		Short: "在本地 bucket 清单中搜索软件",
-		Args:  cobra.ExactArgs(1),
+		Use:         "search <keyword>",
+		Short:       "在本地 bucket 清单中搜索软件",
+		Args:        cobra.ExactArgs(1),
+		Annotations: map[string]string{"localQuery": "true"},
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if official {
+				if st.jsonOut {
+					return fail(2, fmt.Errorf("--official 不支持 --json"))
+				}
+				if bucket != "" {
+					return fail(2, fmt.Errorf("--official 不支持 --bucket"))
+				}
+				if err := st.runner.Stream("scoop", "search", args[0]); err != nil {
+					return fail(execx.ExitCode(err), fmt.Errorf("scoop search 失败"))
+				}
+				return nil
+			}
 			results := st.sc.Search(args[0], bucket)
 			if st.jsonOut {
 				type row struct {
@@ -135,26 +149,7 @@ func newSearchCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&bucket, "bucket", "", "只搜索指定 bucket")
-	return cmd
-}
-
-func newListCmd() *cobra.Command {
-	var outdated bool
-	cmd := &cobra.Command{
-		Use:   "list",
-		Short: "列出已安装软件（--outdated 只显示可更新的）",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			scoopArgs := []string{"list"}
-			if outdated {
-				scoopArgs = []string{"status"}
-			}
-			if err := st.runner.Stream("scoop", scoopArgs...); err != nil {
-				return fail(execx.ExitCode(err), fmt.Errorf("scoop %s 失败", scoopArgs[0]))
-			}
-			return nil
-		},
-	}
-	cmd.Flags().BoolVar(&outdated, "outdated", false, "只显示可更新的软件")
+	cmd.Flags().BoolVar(&official, "official", false, "调用官方 scoop search（不支持 --bucket / --json；默认使用本地 Go 搜索）")
 	return cmd
 }
 

@@ -120,7 +120,7 @@ func newRootCmd() *cobra.Command {
 
 使用 "scoop-sp help <命令>" 查看某个命令的详细用法。`,
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
-			return initState()
+			return initState(cmd)
 		},
 	}
 	root.PersistentFlags().StringVar(&st.cfgPath, "config", "", "配置文件路径（默认 "+config.Path()+"）")
@@ -160,7 +160,11 @@ func normalizeProxy(p string) string {
 	return p
 }
 
-func initState() error {
+func isLocalQuery(cmd *cobra.Command) bool {
+	return cmd != nil && cmd.Annotations["localQuery"] == "true"
+}
+
+func initState(cmd *cobra.Command) error {
 	cfgPath := st.cfgPath
 	if cfgPath == "" {
 		cfgPath = config.Path()
@@ -172,11 +176,22 @@ func initState() error {
 	runner := execx.New()
 	runner.Verbose = st.verbose
 
-	sc := &scoop.Scoop{Root: scoop.DetectRoot(runner, cfg.Scoop.Root), Runner: runner}
+	localOnly := isLocalQuery(cmd)
+	var root string
+	if localOnly {
+		root = scoop.DetectRootLocal(cfg.Scoop.Root)
+	} else {
+		root = scoop.DetectRoot(runner, cfg.Scoop.Root)
+	}
+	sc := &scoop.Scoop{Root: root, Runner: runner}
 
 	proxy := normalizeProxy(cfg.Network.Proxy)
 	if proxy == "" {
-		proxy = normalizeProxy(sc.ScoopProxy())
+		if localOnly {
+			proxy = normalizeProxy(sc.ScoopProxyLocal())
+		} else {
+			proxy = normalizeProxy(sc.ScoopProxy())
+		}
 	}
 	if proxy == "" {
 		proxy = normalizeProxy(os.Getenv("HTTPS_PROXY"))

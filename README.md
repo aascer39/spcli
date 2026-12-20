@@ -41,7 +41,7 @@ spcli doctor
 需要 Go 1.27+（Windows）。
 
 ```pwsh
-go build -trimpath -ldflags "-s -w -X github.com/aascer39/spcli/internal/cli.Version=0.2.0" -o bin/spcli.exe ./cmd/spcli
+go build -trimpath -ldflags "-s -w -X github.com/aascer39/spcli/internal/cli.Version=0.1.2" -o bin/spcli.exe ./cmd/spcli
 ```
 
 运行测试：

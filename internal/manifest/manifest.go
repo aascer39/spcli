@@ -6,8 +6,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
+	"sync"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
@@ -24,31 +25,32 @@ type Meta struct {
 	HasAutoupdate bool
 }
 
-// ReadMeta parses display metadata from a manifest file.
+// ReadMeta parses display metadata from a manifest file. It decodes only the
+// fields Scoop's UI needs instead of the whole manifest into a map, which is
+// significantly faster when scanning thousands of manifests.
 func ReadMeta(path string) (Meta, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return Meta{}, err
 	}
-	var obj map[string]any
-	if err := json.Unmarshal(data, &obj); err != nil {
+	var raw struct {
+		Version     string          `json:"version"`
+		Description string          `json:"description"`
+		Homepage    string          `json:"homepage"`
+		Checkver    json.RawMessage `json:"checkver"`
+		Autoupdate  json.RawMessage `json:"autoupdate"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
 		return Meta{}, fmt.Errorf("解析 %s 失败: %w", path, err)
 	}
-	str := func(k string) string {
-		if v, ok := obj[k].(string); ok {
-			return v
-		}
-		return ""
-	}
-	m := Meta{
-		Path:        path,
-		Version:     str("version"),
-		Description: str("description"),
-		Homepage:    str("homepage"),
-	}
-	_, m.HasCheckver = obj["checkver"]
-	_, m.HasAutoupdate = obj["autoupdate"]
-	return m, nil
+	return Meta{
+		Path:          path,
+		Version:       raw.Version,
+		Description:   raw.Description,
+		Homepage:      raw.Homepage,
+		HasCheckver:   len(raw.Checkver) > 0,
+		HasAutoupdate: len(raw.Autoupdate) > 0,
+	}, nil
 }
 
 func nonEmptyString(v any) (string, bool) {
@@ -112,7 +114,7 @@ func Validate(data []byte) (errs []string, warns []string) {
 		for name := range arch {
 			archNames = append(archNames, name)
 		}
-		sort.Strings(archNames)
+		slices.Sort(archNames)
 		for _, name := range archNames {
 			am, ok := arch[name].(map[string]any)
 			if !ok {
@@ -144,27 +146,58 @@ func Validate(data []byte) (errs []string, warns []string) {
 	return errs, warns
 }
 
+type compiledSchema struct {
+	sch *jsonschema.Schema
+	err string
+}
+
+// schemaCache memoizes compiled schemas by path so bulk validation does not
+// re-read and recompile Scoop's schema for every manifest.
+var schemaCache sync.Map
+
+func loadSchema(schemaPath string) (*jsonschema.Schema, string) {
+	if v, ok := schemaCache.Load(schemaPath); ok {
+		cs := v.(compiledSchema)
+		return cs.sch, cs.err
+	}
+	schemaData, err := os.ReadFile(schemaPath)
+	if err != nil {
+		return nil, ""
+	}
+	compiler := jsonschema.NewCompiler()
+	schemaDoc, err := jsonschema.UnmarshalJSON(bytes.NewReader(schemaData))
+	if err != nil {
+		cs := compiledSchema{err: "加载 schema 失败: " + err.Error()}
+		schemaCache.Store(schemaPath, cs)
+		return nil, cs.err
+	}
+	if err := compiler.AddResource("scoop-schema.json", schemaDoc); err != nil {
+		cs := compiledSchema{err: "加载 schema 失败: " + err.Error()}
+		schemaCache.Store(schemaPath, cs)
+		return nil, cs.err
+	}
+	sch, err := compiler.Compile("scoop-schema.json")
+	if err != nil {
+		cs := compiledSchema{err: "编译 schema 失败: " + err.Error()}
+		schemaCache.Store(schemaPath, cs)
+		return nil, cs.err
+	}
+	schemaCache.Store(schemaPath, compiledSchema{sch: sch})
+	return sch, ""
+}
+
 // SchemaValidate validates a manifest against Scoop's schema.json when available.
 // The bool result reports whether schema validation actually ran.
 func SchemaValidate(data []byte, schemaPath string) (bool, []string) {
 	if schemaPath == "" {
 		return false, nil
 	}
-	schemaData, err := os.ReadFile(schemaPath)
-	if err != nil {
-		return false, nil
-	}
-	compiler := jsonschema.NewCompiler()
-	schemaDoc, err := jsonschema.UnmarshalJSON(bytes.NewReader(schemaData))
-	if err != nil {
-		return false, []string{"加载 schema 失败: " + err.Error()}
-	}
-	if err := compiler.AddResource("scoop-schema.json", schemaDoc); err != nil {
-		return true, []string{"加载 schema 失败: " + err.Error()}
-	}
-	sch, err := compiler.Compile("scoop-schema.json")
-	if err != nil {
-		return true, []string{"编译 schema 失败: " + err.Error()}
+	sch, schemaErr := loadSchema(schemaPath)
+	if sch == nil {
+		if schemaErr == "" {
+			return false, nil
+		}
+		return true, []string{schemaErr}
 	}
 	inst, err := jsonschema.UnmarshalJSON(bytes.NewReader(data))
 	if err != nil {
@@ -206,7 +239,7 @@ func SyncReadme(readmePath, bucketDir string) (bool, error) {
 		}
 		names = append(names, strings.TrimSuffix(e.Name(), ".json"))
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 
 	var sb strings.Builder
 	sb.WriteString(ReadmeStart + "\n\n| 软件 | 版本 | 说明 |\n| --- | --- | --- |\n")

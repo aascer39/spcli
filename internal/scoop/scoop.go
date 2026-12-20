@@ -1,10 +1,17 @@
 package scoop
 
 import (
+	"cmp"
+	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"sort"
+	"runtime"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/aascer39/spcli/internal/execx"
 	"github.com/aascer39/spcli/internal/manifest"
@@ -16,23 +23,60 @@ type Scoop struct {
 	Runner *execx.Runner
 }
 
-// DetectRoot finds the Scoop root: explicit config first, then `scoop prefix scoop`,
-// then $SCOOP, then ~/scoop.
+// DetectRoot finds the Scoop root without spawning a process when possible:
+// explicit config first, then $SCOOP, then the shim location on PATH
+// (<root>\shims\scoop.*), then ~/scoop, and only finally `scoop prefix scoop`.
 func DetectRoot(r *execx.Runner, configured string) string {
 	if strings.TrimSpace(configured) != "" {
 		return filepath.Clean(configured)
 	}
-	if out, err := r.Run("scoop", "prefix", "scoop"); err == nil && out != "" {
-		line := strings.Split(strings.TrimSpace(out), "\n")[0]
-		p := filepath.Clean(strings.TrimSpace(line))
-		// <root>\apps\scoop\current -> <root>
-		return filepath.Dir(filepath.Dir(filepath.Dir(p)))
-	}
-	if p := os.Getenv("SCOOP"); p != "" {
+	if p := strings.TrimSpace(os.Getenv("SCOOP")); p != "" {
 		return filepath.Clean(p)
+	}
+	if root, ok := rootFromShim(); ok {
+		return root
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		candidate := filepath.Join(home, "scoop")
+		if isScoopRoot(candidate) {
+			return candidate
+		}
+	}
+	if r != nil {
+		if out, err := r.Run("scoop", "prefix", "scoop"); err == nil && out != "" {
+			line := strings.Split(strings.TrimSpace(out), "\n")[0]
+			p := filepath.Clean(strings.TrimSpace(line))
+			// <root>\apps\scoop\current -> <root>
+			return filepath.Dir(filepath.Dir(filepath.Dir(p)))
+		}
 	}
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, "scoop")
+}
+
+func rootFromShim() (string, bool) {
+	p, err := exec.LookPath("scoop")
+	if err != nil {
+		return "", false
+	}
+	dir := filepath.Dir(p)
+	if !strings.EqualFold(filepath.Base(dir), "shims") {
+		return "", false
+	}
+	root := filepath.Dir(dir)
+	if !isScoopRoot(root) {
+		return "", false
+	}
+	return root, true
+}
+
+func isScoopRoot(dir string) bool {
+	for _, sub := range []string{"apps", "buckets"} {
+		if st, err := os.Stat(filepath.Join(dir, sub)); err == nil && st.IsDir() {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Scoop) BucketsDir() string           { return filepath.Join(s.Root, "buckets") }
@@ -63,7 +107,7 @@ func (s *Scoop) Buckets() []string {
 			names = append(names, e.Name())
 		}
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	return names
 }
 
@@ -91,7 +135,7 @@ func (s *Scoop) ManifestNames(bucket string) []string {
 		}
 		names = append(names, strings.TrimSuffix(e.Name(), ".json"))
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	return names
 }
 
@@ -107,24 +151,79 @@ func (s *Scoop) InstalledApps() []string {
 			names = append(names, e.Name())
 		}
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	return names
 }
 
-// ScoopProxy returns the proxy configured in Scoop, if any.
+// ScoopProxy returns the proxy configured in Scoop, if any. It reads Scoop's
+// config.json directly first and only falls back to `scoop config proxy`.
 func (s *Scoop) ScoopProxy() string {
+	if p := scoopProxyFromConfig(); p != "" {
+		return normalizeProxyURL(p)
+	}
+	if s.Runner == nil {
+		return ""
+	}
 	out, err := s.Runner.Run("scoop", "config", "proxy")
 	if err != nil {
 		return ""
 	}
-	out = strings.TrimSpace(out)
-	if out == "" || out == "none" {
+	return normalizeProxyURL(out)
+}
+
+func scoopProxyFromConfig() string {
+	return configString(readScoopConfig(), "proxy")
+}
+
+// readScoopConfig reads Scoop's config.json directly, avoiding a PowerShell
+// round trip for values we need frequently (proxy, global_path, flags).
+func readScoopConfig() map[string]any {
+	configHome := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME"))
+	if configHome == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return nil
+		}
+		configHome = filepath.Join(home, ".config")
+	}
+	data, err := os.ReadFile(filepath.Join(configHome, "scoop", "config.json"))
+	if err != nil {
+		return nil
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return nil
+	}
+	return cfg
+}
+
+func configString(cfg map[string]any, key string) string {
+	if v, ok := cfg[key].(string); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
+func configBool(cfg map[string]any, key string) bool {
+	switch v := cfg[key].(type) {
+	case bool:
+		return v
+	case string:
+		b, _ := strconv.ParseBool(strings.TrimSpace(v))
+		return b
+	}
+	return false
+}
+
+func normalizeProxyURL(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" || p == "none" {
 		return ""
 	}
-	if !strings.Contains(out, "://") {
-		out = "http://" + out
+	if !strings.Contains(p, "://") {
+		p = "http://" + p
 	}
-	return out
+	return p
 }
 
 // SchemaPath returns the Scoop manifest schema bundled with the local Scoop checkout.
@@ -134,6 +233,15 @@ func (s *Scoop) SchemaPath() string {
 		if st, err := os.Stat(p); err == nil && !st.IsDir() {
 			return p
 		}
+	}
+	if s.Root != "" {
+		p := filepath.Join(s.Root, "apps", "scoop", "current", "schema.json")
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return p
+		}
+	}
+	if s.Runner == nil {
+		return ""
 	}
 	out, err := s.Runner.Run("scoop", "prefix", "scoop")
 	if err != nil || out == "" {
@@ -168,40 +276,103 @@ func (s *Scoop) FindApp(app, personal string, preferPersonal bool) (bucket, path
 // Search returns manifests matching keyword.
 // Name matches take priority; description matches are only returned when no
 // name matches exist. bucket == "" searches all buckets.
+// Manifests are read concurrently by a small worker pool.
 func (s *Scoop) Search(keyword, bucket string) []manifest.Meta {
 	kw := strings.ToLower(strings.TrimSpace(keyword))
 	buckets := s.Buckets()
 	if bucket != "" {
 		buckets = []string{bucket}
 	}
-	var nameMatches, descMatches []manifest.Meta
+
+	type task struct {
+		bucket string
+		name   string
+		path   string
+	}
+	var tasks []task
 	for _, b := range buckets {
 		dir := s.ManifestsDir(b)
 		for _, name := range s.ManifestNames(b) {
-			meta, err := manifest.ReadMeta(filepath.Join(dir, name+".json"))
-			if err != nil {
-				continue
+			tasks = append(tasks, task{bucket: b, name: name, path: filepath.Join(dir, name+".json")})
+		}
+	}
+	if len(tasks) == 0 {
+		return nil
+	}
+
+	const (
+		kindNone = iota
+		kindName
+		kindDesc
+	)
+	hits := make([]searchHit, len(tasks))
+
+	workers := min(runtime.NumCPU(), 8)
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= len(tasks) {
+					return
+				}
+				t := tasks[i]
+				meta, err := manifest.ReadMeta(t.path)
+				if err != nil {
+					continue
+				}
+				meta.Name, meta.Bucket = t.name, t.bucket
+				lowerName := strings.ToLower(t.name)
+				switch {
+				case kw == "" || strings.Contains(lowerName, kw):
+					hits[i] = searchHit{meta: meta, kind: kindName, seq: i}
+				case strings.Contains(strings.ToLower(meta.Description), kw):
+					hits[i] = searchHit{meta: meta, kind: kindDesc, seq: i}
+				default:
+					hits[i] = searchHit{kind: kindNone, seq: i}
+				}
 			}
-			meta.Name, meta.Bucket = name, b
-			lowerName := strings.ToLower(name)
-			switch {
-			case kw == "" || strings.Contains(lowerName, kw):
-				nameMatches = append(nameMatches, meta)
-			case strings.Contains(strings.ToLower(meta.Description), kw):
-				descMatches = append(descMatches, meta)
-			}
+		})
+	}
+	wg.Wait()
+
+	var nameMatches, descMatches []searchHit
+	for _, h := range hits {
+		switch h.kind {
+		case kindName:
+			nameMatches = append(nameMatches, h)
+		case kindDesc:
+			descMatches = append(descMatches, h)
 		}
 	}
 	if len(nameMatches) > 0 {
-		sort.SliceStable(nameMatches, func(i, j int) bool {
-			return matchRank(nameMatches[i].Name, kw) < matchRank(nameMatches[j].Name, kw)
+		slices.SortStableFunc(nameMatches, func(a, b searchHit) int {
+			if c := cmp.Compare(matchRank(a.meta.Name, kw), matchRank(b.meta.Name, kw)); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.seq, b.seq)
 		})
-		return nameMatches
+		return extractMetas(nameMatches)
 	}
 	if len(descMatches) > 50 {
 		descMatches = descMatches[:50]
 	}
-	return descMatches
+	return extractMetas(descMatches)
+}
+
+type searchHit struct {
+	meta manifest.Meta
+	kind int
+	seq  int
+}
+
+func extractMetas(hits []searchHit) []manifest.Meta {
+	out := make([]manifest.Meta, len(hits))
+	for i, h := range hits {
+		out[i] = h.meta
+	}
+	return out
 }
 
 func matchRank(name, kw string) int {

@@ -12,7 +12,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestParseRepoRef(t *testing.T) {
@@ -318,5 +320,84 @@ func TestBuildManifestPrefixedTagCheckver(t *testing.T) {
 	auto := doc["autoupdate"].(map[string]any)["architecture"].(map[string]any)["64bit"].(map[string]any)
 	if auto["url"] != "https://github.com/jqlang/jq/releases/download/jq-$version/jq-win64.exe" {
 		t.Errorf("autoupdate url = %v", auto["url"])
+	}
+}
+
+func TestGenerateDownloadsAssetsInParallel(t *testing.T) {
+	zip64 := makeZip(t, map[string]string{"demo-1.2.3/demo.exe": "exe64"})
+	zipArm := makeZip(t, map[string]string{"demo-1.2.3-arm64/demo.exe": "exeArm"})
+
+	var mu sync.Mutex
+	inFlight := 0
+	maxInFlight := 0
+	release := make(chan struct{})
+	bothStarted := make(chan struct{})
+	var closeOnce sync.Once
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/repos/acme/demo", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(RepoInfo{Name: "demo", FullName: "acme/demo"})
+	})
+	mux.HandleFunc("/repos/acme/demo/releases/latest", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(Release{
+			TagName: "v1.2.3",
+			Assets: []Asset{
+				{Name: "demo-1.2.3-windows-amd64.zip", BrowserDownloadURL: "http://" + r.Host + "/dl/amd64.zip"},
+				{Name: "demo-1.2.3-windows-arm64.zip", BrowserDownloadURL: "http://" + r.Host + "/dl/arm64.zip"},
+			},
+		})
+	})
+	download := func(data []byte) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			inFlight++
+			if inFlight > maxInFlight {
+				maxInFlight = inFlight
+			}
+			if inFlight == 2 {
+				closeOnce.Do(func() { close(bothStarted) })
+			}
+			mu.Unlock()
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+			mu.Lock()
+			inFlight--
+			mu.Unlock()
+			_, _ = w.Write(data)
+		}
+	}
+	mux.HandleFunc("/dl/amd64.zip", download(zip64))
+	mux.HandleFunc("/dl/arm64.zip", download(zipArm))
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	client := &Client{
+		Ref:     RepoRef{Owner: "acme", Repo: "demo"},
+		APIBase: srv.URL,
+		HTTP:    srv.Client(),
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := Generate(client, GenerateOptions{})
+		done <- err
+	}()
+
+	select {
+	case <-bothStarted:
+		close(release)
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Error("downloads did not run concurrently")
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if maxInFlight < 2 {
+		t.Errorf("max concurrent downloads = %d, want 2", maxInFlight)
 	}
 }

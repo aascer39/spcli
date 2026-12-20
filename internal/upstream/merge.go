@@ -3,8 +3,9 @@ package upstream
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -139,11 +140,7 @@ func mergeMaps(prefix string, base, local, incoming map[string]any, conflicts *[
 	for k := range incoming {
 		keys[k] = struct{}{}
 	}
-	ordered := make([]string, 0, len(keys))
-	for k := range keys {
-		ordered = append(ordered, k)
-	}
-	sort.Strings(ordered)
+	ordered := slices.Sorted(maps.Keys(keys))
 
 	out := make(map[string]any, len(ordered))
 	for _, k := range ordered {

@@ -11,7 +11,7 @@
 - `install`：一键安装软件（优先个人 bucket，支持 `bucket/app`、本地清单路径、URL）
 - `uninstall`（别名 `remove` / `rm`）：卸载软件（封装 `scoop uninstall`，支持 `-g`、`--purge`、`--yes`）
 - `hold` / `unhold`：锁定/解除锁定软件，阻止或恢复 `scoop update` 更新（支持 `-g`）
-- `search` / `list` / `status` / `update`：搜索、已安装列表、过期检查与更新
+- `search` / `list` / `status` / `update`：搜索、已安装列表、过期检查与更新；`status` 并行执行 `git fetch`（Scoop 与所有 bucket），本地状态由 Go 直接读取 apps 目录、安装元数据与清单计算（不再启动 PowerShell），支持 `--local` 跳过远程检查
 - `clean`：清理 Scoop 下载缓存与旧版本目录，支持 `--dry-run` 预览
 - `manifest`：校验清单、运行 `checkver -Update` 补全版本与哈希、同步 README 软件表、提交并推送到个人 bucket 仓库；`manifest add --github owner/repo` 可从 GitHub 最新 Release 自动生成清单；`manifest add <bucket>/<app>` 从上游 bucket 拉取清单并记录上游来源，`manifest sync` 检查并同步上游修改
 - `bucket`：同步本地仓库 clone 与本机 Scoop bucket
@@ -107,7 +107,7 @@ scoop-sp
 ├── unhold <app>...  [-g]
 ├── search <keyword> [--bucket <name>] [--json]
 ├── list [--outdated]
-├── status
+├── status [--local]
 ├── update [app...] [--all]
 ├── clean [cache|apps|all] [--dry-run] [--yes] [--keep N]
 ├── manifest
@@ -142,6 +142,7 @@ scoop-sp hold nu
 scoop-sp unhold nu
 scoop-sp search nu
 scoop-sp status
+scoop-sp status --local
 scoop-sp clean all --dry-run
 scoop-sp clean cache --keep 5 --yes
 scoop-sp manifest add .\mytool.json

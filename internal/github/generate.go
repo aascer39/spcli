@@ -3,14 +3,16 @@ package github
 import (
 	"archive/zip"
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
+	"sync"
 )
 
 var (
@@ -88,22 +90,35 @@ type manifestDoc struct {
 
 // Generate inspects the latest GitHub release and produces a Scoop manifest.
 func Generate(client *Client, opts GenerateOptions) (*Generated, error) {
+	var progressMu sync.Mutex
 	progress := func(format string, args ...any) {
 		if opts.Progress != nil {
+			progressMu.Lock()
 			opts.Progress(fmt.Sprintf(format, args...))
+			progressMu.Unlock()
 		}
 	}
 
-	progress("读取 GitHub 仓库 %s ...", client.Ref)
-	repo, err := client.FetchRepo()
-	if err != nil {
-		return nil, err
+	progress("读取 GitHub 仓库 %s 与最新 Release ...", client.Ref)
+	var (
+		repo    *RepoInfo
+		rel     *Release
+		repoErr error
+		relErr  error
+		fetchWG sync.WaitGroup
+	)
+	fetchWG.Go(func() {
+		repo, repoErr = client.FetchRepo()
+	})
+	fetchWG.Go(func() {
+		rel, relErr = client.FetchLatestRelease()
+	})
+	fetchWG.Wait()
+	if repoErr != nil {
+		return nil, repoErr
 	}
-
-	progress("读取最新 Release ...")
-	rel, err := client.FetchLatestRelease()
-	if err != nil {
-		return nil, err
+	if relErr != nil {
+		return nil, relErr
 	}
 
 	version, tagTemplate, err := versionFromTag(rel.TagName)
@@ -139,46 +154,34 @@ func Generate(client *Client, opts GenerateOptions) (*Generated, error) {
 	}
 	defer os.RemoveAll(tmpDir)
 
-	entries := map[string]selectedAsset{}
-	for _, arch := range archOrder {
+	// Download and inspect each architecture's asset concurrently.
+	type assetResult struct {
+		entry selectedAsset
+		err   error
+	}
+	results := make([]assetResult, len(archOrder))
+	var assetWG sync.WaitGroup
+	for i, arch := range archOrder {
 		a, ok := selected[arch]
 		if !ok {
 			continue
 		}
-		ext := strings.ToLower(filepath.Ext(a.Name))
-		hash := digestHash(a.Digest)
-		var localPath string
-		if hash == "" || ext == ".zip" {
-			localPath = filepath.Join(tmpDir, arch+"-"+safeFilename(a.Name))
-			progress("下载 %s ...", a.Name)
-			computed, err := client.DownloadToFile(a.BrowserDownloadURL, localPath)
-			if err != nil {
-				return nil, fmt.Errorf("下载 %s 失败: %w", a.Name, err)
-			}
-			if hash != "" && hash != computed {
-				return nil, fmt.Errorf("%s 的 SHA256 与 GitHub digest 不一致: digest=%s downloaded=%s", a.Name, hash, computed)
-			}
-			hash = computed
-		}
-		if hash == "" {
-			return nil, fmt.Errorf("无法获取 %s 的 SHA256", a.Name)
-		}
+		assetWG.Go(func() {
+			entry, err := buildAssetEntry(client, tmpDir, arch, a, appName, repo.Name, progress)
+			results[i] = assetResult{entry: entry, err: err}
+		})
+	}
+	assetWG.Wait()
 
-		entry := selectedAsset{Arch: arch, Asset: a, Hash: hash}
-		switch ext {
-		case ".zip":
-			extractDir, bin, err := inspectZip(localPath, appName, repo.Name, a.Name)
-			if err != nil {
-				return nil, fmt.Errorf("%s: %w", a.Name, err)
-			}
-			entry.ExtractDir = extractDir
-			entry.Bin = bin
-		case ".exe":
-			entry.Bin = a.Name
-		default:
-			return nil, fmt.Errorf("%w: 不支持的资产类型 %s", ErrUnsupported, a.Name)
+	entries := map[string]selectedAsset{}
+	for i, arch := range archOrder {
+		if _, ok := selected[arch]; !ok {
+			continue
 		}
-		entries[arch] = entry
+		if results[i].err != nil {
+			return nil, results[i].err
+		}
+		entries[arch] = results[i].entry
 	}
 
 	data, err := buildManifest(client.Ref, repo, version, tagTemplate, entries)
@@ -198,6 +201,43 @@ func Generate(client *Client, opts GenerateOptions) (*Generated, error) {
 		Release: rel,
 		Assets:  assets,
 	}, nil
+}
+
+func buildAssetEntry(client *Client, tmpDir, arch string, a Asset, appName, repoName string, progress func(string, ...any)) (selectedAsset, error) {
+	ext := strings.ToLower(filepath.Ext(a.Name))
+	hash := digestHash(a.Digest)
+	var localPath string
+	if hash == "" || ext == ".zip" {
+		localPath = filepath.Join(tmpDir, arch+"-"+safeFilename(a.Name))
+		progress("下载 %s ...", a.Name)
+		computed, err := client.DownloadToFile(a.BrowserDownloadURL, localPath)
+		if err != nil {
+			return selectedAsset{}, fmt.Errorf("下载 %s 失败: %w", a.Name, err)
+		}
+		if hash != "" && hash != computed {
+			return selectedAsset{}, fmt.Errorf("%s 的 SHA256 与 GitHub digest 不一致: digest=%s downloaded=%s", a.Name, hash, computed)
+		}
+		hash = computed
+	}
+	if hash == "" {
+		return selectedAsset{}, fmt.Errorf("无法获取 %s 的 SHA256", a.Name)
+	}
+
+	entry := selectedAsset{Arch: arch, Asset: a, Hash: hash}
+	switch ext {
+	case ".zip":
+		extractDir, bin, err := inspectZip(localPath, appName, repoName, a.Name)
+		if err != nil {
+			return selectedAsset{}, fmt.Errorf("%s: %w", a.Name, err)
+		}
+		entry.ExtractDir = extractDir
+		entry.Bin = bin
+	case ".exe":
+		entry.Bin = a.Name
+	default:
+		return selectedAsset{}, fmt.Errorf("%w: 不支持的资产类型 %s", ErrUnsupported, a.Name)
+	}
+	return entry, nil
 }
 
 func versionFromTag(tag string) (version, tagTemplate string, err error) {
@@ -513,11 +553,11 @@ func inspectZip(zipPath, appName, repoName, assetName string) (extractDir, bin s
 	if len(exes) == 0 {
 		return "", "", fmt.Errorf("%w: 压缩包中没有找到 .exe 文件", ErrUnsupported)
 	}
-	sort.Slice(exes, func(i, j int) bool {
-		if exes[i].score != exes[j].score {
-			return exes[i].score > exes[j].score
+	slices.SortFunc(exes, func(a, b exeCandidate) int {
+		if c := cmp.Compare(b.score, a.score); c != 0 {
+			return c
 		}
-		return exes[i].rel < exes[j].rel
+		return cmp.Compare(a.rel, b.rel)
 	})
 	return extractDir, exes[0].rel, nil
 }

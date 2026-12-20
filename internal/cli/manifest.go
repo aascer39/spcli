@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -9,7 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -65,7 +66,7 @@ func validateManifest(data []byte, name string) (errs, warns []string) {
 }
 
 func fetchURL(raw string) ([]byte, error) {
-	transport := &http.Transport{}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
 	if st.runner.Proxy != "" {
 		if pu, err := url.Parse(st.runner.Proxy); err == nil {
 			transport.Proxy = http.ProxyURL(pu)
@@ -433,7 +434,7 @@ func newManifestValidateCmd() *cobra.Command {
 						names = append(names, strings.TrimSuffix(e.Name(), ".json"))
 					}
 				}
-				sort.Strings(names)
+				slices.Sort(names)
 			}
 			if len(names) == 0 {
 				fmt.Println("没有可校验的清单")
@@ -499,7 +500,7 @@ func newManifestListCmd() *cobra.Command {
 				meta.Name = name
 				metas = append(metas, meta)
 			}
-			sort.Slice(metas, func(i, j int) bool { return metas[i].Name < metas[j].Name })
+			slices.SortFunc(metas, func(a, b manifest.Meta) int { return cmp.Compare(a.Name, b.Name) })
 
 			if showUpstream {
 				tracked, err := upstream.LoadAll(st.repo.Dir)

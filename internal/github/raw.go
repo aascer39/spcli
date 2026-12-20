@@ -7,8 +7,22 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
+
+// rawClients caches HTTP clients per proxy so sequential raw file downloads
+// reuse connections (keep-alive) instead of doing a fresh handshake each time.
+var rawClients sync.Map
+
+func rawHTTPClient(proxy string) *http.Client {
+	if c, ok := rawClients.Load(proxy); ok {
+		return c.(*http.Client)
+	}
+	c := newHTTPClient(proxy, 30*time.Second)
+	actual, _ := rawClients.LoadOrStore(proxy, c)
+	return actual.(*http.Client)
+}
 
 // ErrNotFound is returned when a raw repository file does not exist.
 var ErrNotFound = errors.New("上游文件不存在")
@@ -42,7 +56,7 @@ func fetchRawFile(baseURL, proxy string, ref RepoRef, branch, path string) ([]by
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 
-	client := newHTTPClient(proxy, 30*time.Second)
+	client := rawHTTPClient(proxy)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("请求上游文件失败: %w", err)

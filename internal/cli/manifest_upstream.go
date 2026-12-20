@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/spf13/cobra"
 
@@ -237,11 +238,12 @@ syncMode=script-only（默认）的应用只同步安装脚本等非版本字段
 			}
 
 			opts := syncOptions{check: check, dryRun: dryRun, force: force}
+			raws := prefetchUpstreamManifests(targets, tracked)
 			results := make([]syncResult, 0, len(targets))
 			var synced []string
 			conflicts, failures := 0, 0
-			for _, app := range targets {
-				res, ok := syncOneApp(app, tracked[app], opts)
+			for i, app := range targets {
+				res, ok := syncOneApp(app, tracked[app], opts, raws[i].raw, raws[i].err)
 				results = append(results, res)
 				switch res.Status {
 				case "synced":
@@ -316,21 +318,46 @@ type syncOptions struct {
 	force  bool
 }
 
-func syncOneApp(app string, src upstream.Source, opts syncOptions) (syncResult, bool) {
-	failRes := func(status, format string, args ...any) (syncResult, bool) {
-		return syncResult{App: app, Status: status, Detail: fmt.Sprintf(format, args...)}, false
+type fetchedManifest struct {
+	raw []byte
+	err error
+}
+
+// prefetchUpstreamManifests downloads all target manifests concurrently so
+// network latency overlaps instead of adding up across apps.
+func prefetchUpstreamManifests(targets []string, tracked map[string]upstream.Source) []fetchedManifest {
+	raws := make([]fetchedManifest, len(targets))
+	sem := make(chan struct{}, 6)
+	var wg sync.WaitGroup
+	for i, app := range targets {
+		wg.Go(func() {
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			raws[i].raw, raws[i].err = fetchUpstreamRaw(tracked[app])
+		})
 	}
+	wg.Wait()
+	return raws
+}
+
+func fetchUpstreamRaw(src upstream.Source) ([]byte, error) {
 	ref, err := github.ParseRepoRef(src.Repo)
 	if err != nil {
-		return failRes("error", "上游仓库无效: %v", err)
+		return nil, fmt.Errorf("上游仓库无效: %v", err)
 	}
 	branch := src.Ref
 	if branch == "" {
 		branch = upstream.DefaultRef
 	}
-	raw, err := github.FetchRawFile(st.runner.Proxy, ref, branch, src.Path)
-	if err != nil {
-		return failRes("error", "拉取上游清单失败: %v", err)
+	return github.FetchRawFile(st.runner.Proxy, ref, branch, src.Path)
+}
+
+func syncOneApp(app string, src upstream.Source, opts syncOptions, raw []byte, fetchErr error) (syncResult, bool) {
+	failRes := func(status, format string, args ...any) (syncResult, bool) {
+		return syncResult{App: app, Status: status, Detail: fmt.Sprintf(format, args...)}, false
+	}
+	if fetchErr != nil {
+		return failRes("error", "拉取上游清单失败: %v", fetchErr)
 	}
 	newHash := upstream.Hash(raw)
 	if newHash == src.UpstreamSHA256 {

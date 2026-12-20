@@ -3,6 +3,8 @@ package scoop
 import (
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -47,6 +49,70 @@ func TestSearchDescriptionFallback(t *testing.T) {
 	results := s.Search("written in rust", "")
 	if len(results) != 1 || results[0].Name != "foo" {
 		t.Fatalf("unexpected results: %+v", results)
+	}
+}
+
+func TestDetectRootConfiguredAndEnv(t *testing.T) {
+	dir := t.TempDir()
+	if got := DetectRoot(nil, dir); got != filepath.Clean(dir) {
+		t.Errorf("configured root = %q, want %q", got, filepath.Clean(dir))
+	}
+	t.Setenv("SCOOP", dir)
+	if got := DetectRoot(nil, ""); got != filepath.Clean(dir) {
+		t.Errorf("SCOOP root = %q, want %q", got, filepath.Clean(dir))
+	}
+}
+
+func TestIsScoopRoot(t *testing.T) {
+	root := t.TempDir()
+	if isScoopRoot(root) {
+		t.Error("empty dir should not be a scoop root")
+	}
+	if err := os.MkdirAll(filepath.Join(root, "buckets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !isScoopRoot(root) {
+		t.Error("dir with buckets should be a scoop root")
+	}
+}
+
+func TestRootFromShim(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("scoop shims are Windows-specific")
+	}
+	root := t.TempDir()
+	shimDir := filepath.Join(root, "shims")
+	if err := os.MkdirAll(filepath.Join(root, "apps"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(shimDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(shimDir, "scoop.cmd"), []byte("@echo off\r\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", shimDir)
+	got, ok := rootFromShim()
+	if !ok || !strings.EqualFold(got, root) {
+		t.Errorf("rootFromShim() = %q, %v; want %q, true", got, ok, root)
+	}
+}
+
+func TestScoopProxyFromConfig(t *testing.T) {
+	cfgHome := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", cfgHome)
+	dir := filepath.Join(cfgHome, "scoop")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"proxy":"127.0.0.1:7890"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := scoopProxyFromConfig(); got != "127.0.0.1:7890" {
+		t.Errorf("scoopProxyFromConfig() = %q, want 127.0.0.1:7890", got)
+	}
+	if got := normalizeProxyURL("127.0.0.1:7890"); got != "http://127.0.0.1:7890" {
+		t.Errorf("normalizeProxyURL = %q", got)
 	}
 }
 

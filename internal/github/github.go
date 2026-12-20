@@ -14,6 +14,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aascer39/spcli/internal/execx"
@@ -114,6 +115,11 @@ type Client struct {
 	Proxy   string
 	APIBase string
 	HTTP    *http.Client
+
+	apiOnce        sync.Once
+	apiClient      *http.Client
+	downloadOnce   sync.Once
+	downloadClient *http.Client
 }
 
 // NewClient creates a client for ref.
@@ -127,12 +133,13 @@ func NewClient(runner *execx.Runner, useGH bool, ref RepoRef, proxy string) *Cli
 }
 
 func newHTTPClient(proxy string, timeout time.Duration) *http.Client {
-	transport := &http.Transport{Proxy: http.ProxyFromEnvironment}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
 	if p := strings.TrimSpace(proxy); p != "" && p != "none" {
 		if pu, err := url.Parse(p); err == nil {
 			transport.Proxy = http.ProxyURL(pu)
 		}
 	}
+	transport.MaxIdleConnsPerHost = 8
 	return &http.Client{Timeout: timeout, Transport: transport}
 }
 
@@ -140,14 +147,20 @@ func (c *Client) apiHTTPClient() *http.Client {
 	if c.HTTP != nil {
 		return c.HTTP
 	}
-	return newHTTPClient(c.Proxy, 60*time.Second)
+	c.apiOnce.Do(func() {
+		c.apiClient = newHTTPClient(c.Proxy, 60*time.Second)
+	})
+	return c.apiClient
 }
 
 func (c *Client) downloadHTTPClient() *http.Client {
 	if c.HTTP != nil {
 		return c.HTTP
 	}
-	return newHTTPClient(c.Proxy, 30*time.Minute)
+	c.downloadOnce.Do(func() {
+		c.downloadClient = newHTTPClient(c.Proxy, 30*time.Minute)
+	})
+	return c.downloadClient
 }
 
 func (c *Client) apiGet(path string, v any) error {
@@ -279,7 +292,8 @@ func (c *Client) DownloadToFile(rawURL, dest string) (string, error) {
 		return "", err
 	}
 	h := sha256.New()
-	_, copyErr := io.Copy(io.MultiWriter(f, h), resp.Body)
+	buf := make([]byte, 256<<10)
+	_, copyErr := io.CopyBuffer(io.MultiWriter(f, h), resp.Body, buf)
 	closeErr := f.Close()
 	if copyErr != nil {
 		return "", copyErr

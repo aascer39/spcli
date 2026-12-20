@@ -158,19 +158,6 @@ func newListCmd() *cobra.Command {
 	return cmd
 }
 
-func newStatusCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:   "status",
-		Short: "查看可更新的软件（封装 scoop status）",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := st.runner.Stream("scoop", "status"); err != nil {
-				return fail(execx.ExitCode(err), fmt.Errorf("scoop status 失败"))
-			}
-			return nil
-		},
-	}
-}
-
 func newUpdateCmd() *cobra.Command {
 	var all bool
 	cmd := &cobra.Command{

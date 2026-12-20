@@ -1,10 +1,11 @@
 package clean
 
 import (
+	"cmp"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 )
@@ -44,11 +45,11 @@ func CachePlan(root string, keep int) (remove []FileEntry, removeBytes, totalByt
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	sort.Slice(all, func(i, j int) bool {
-		if all[i].ModTime.Equal(all[j].ModTime) {
-			return all[i].Path > all[j].Path
+	slices.SortFunc(all, func(a, b FileEntry) int {
+		if c := b.ModTime.Compare(a.ModTime); c != 0 {
+			return c
 		}
-		return all[i].ModTime.After(all[j].ModTime)
+		return cmp.Compare(b.Path, a.Path)
 	})
 	if keep < 0 {
 		keep = 0
@@ -105,11 +106,11 @@ func OldVersionPlan(root string) ([]OldVersion, int64, error) {
 			total += size
 		}
 	}
-	sort.Slice(result, func(i, j int) bool {
-		if result[i].App == result[j].App {
-			return result[i].Version < result[j].Version
+	slices.SortFunc(result, func(a, b OldVersion) int {
+		if c := cmp.Compare(a.App, b.App); c != 0 {
+			return c
 		}
-		return result[i].App < result[j].App
+		return cmp.Compare(a.Version, b.Version)
 	})
 	return result, total, nil
 }

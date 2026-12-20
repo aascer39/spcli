@@ -1,0 +1,162 @@
+# spcli
+
+`spcli` 是一个用 Go 编写的 Scoop 辅助命令行工具，封装 `scoop`、`git` 与 GitHub，用来管理个人 bucket（默认 `aascer-bucket`）。
+
+它不重复实现 Scoop 的功能：安装、清理、版本检查仍然交给 `scoop` 与仓库自带的 `bin/checkver.ps1`，`spcli` 负责统一交互、编排流程、校验结果与同步仓库。
+
+## 功能
+
+- `help` / `version`：查看用途、子命令与版本
+- `install`：一键安装软件（优先个人 bucket，支持 `bucket/app`、本地清单路径、URL）
+- `search` / `list` / `status` / `update`：搜索、已安装列表、过期检查与更新
+- `clean`：清理 Scoop 下载缓存与旧版本目录，支持 `--dry-run` 预览
+- `manifest`：校验清单、运行 `checkver -Update` 补全版本与哈希、同步 README 软件表、提交并推送到个人 bucket 仓库
+- `bucket`：同步本地仓库 clone 与本机 Scoop bucket
+- `doctor`：检查 scoop / git / pwsh / gh / 代理 / bucket / schema 状态
+- `config`：查看和修改配置
+
+## 构建
+
+需要 Go 1.21+（Windows）。
+
+```pwsh
+go build -o bin/spcli.exe ./cmd/spcli
+```
+
+运行测试：
+
+```pwsh
+go test ./...
+```
+
+## 配置
+
+配置文件默认位于 `%APPDATA%\spcli\config.toml`，可用 `--config` 或环境变量 `SPCLI_CONFIG` 指定。
+
+```toml
+[scoop]
+root = ""                                # 留空自动探测（scoop prefix scoop）
+
+[bucket]
+name = "aascer"
+repo = "https://github.com/aascer39/aascer-bucket.git"
+branch = "master"
+local_path = "D:\\Projects\\aascer-bucket"
+prefer_personal = true                   # install 时同名清单优先用个人 bucket
+
+[network]
+proxy = "http://127.0.0.1:7890"          # 留空则读环境变量或 scoop config proxy
+
+[github]
+use_gh = true
+
+[ui]
+lang = "zh"
+color = "auto"
+```
+
+常用配置命令：
+
+```pwsh
+spcli config init
+spcli config set bucket.local_path D:\Projects\aascer-bucket
+spcli config set network.proxy http://127.0.0.1:7890
+spcli config list
+spcli config get bucket.branch
+```
+
+环境变量覆盖：`SPCLI_CONFIG`、`SPCLI_BUCKET_DIR`、`SPCLI_BUCKET_NAME`、`SPCLI_PROXY`。
+
+## 命令
+
+```text
+spcli
+├── help [command]
+├── version
+├── doctor
+├── install <app|bucket/app|manifest.json|url>...  [-g] [--no-update] [--verify]
+├── search <keyword> [--bucket <name>] [--json]
+├── list [--outdated]
+├── status
+├── update [app...] [--all]
+├── clean [cache|apps|all] [--dry-run] [--yes] [--keep N]
+├── manifest
+│   ├── add <manifest.json|url> [--from-bucket <bucket>/<app>] [--name N] [--no-push] [--verify]
+│   ├── update [app...] [--all] [--no-push]
+│   ├── validate [app...]
+│   └── list
+├── bucket
+│   ├── sync [--no-push]
+│   └── status
+└── config
+    ├── init [--force]
+    ├── path
+    ├── list
+    ├── get <key>
+    └── set <key> <value>
+```
+
+常用示例：
+
+```pwsh
+spcli doctor
+spcli install nu
+spcli install aascer/uv --verify
+spcli install .\bucket\trzsz.json
+spcli search nu
+spcli status
+spcli clean all --dry-run
+spcli clean cache --keep 5 --yes
+spcli manifest add .\mytool.json
+spcli manifest add --from-bucket main/uv
+spcli manifest update --all
+spcli manifest validate
+spcli bucket sync
+```
+
+## manifest add 流程
+
+1. 加锁并拉取本地 bucket 仓库（工作区不干净会中止）。
+2. 读取清单（本地文件 / URL / `--from-bucket` 复制），校验软件名。
+3. 写入 `bucket/<name>.json`，做结构校验与 Scoop `schema.json` 校验。
+4. 运行 `pwsh .\bin\checkver.ps1 -App <name> -Update` 补全最新版本、下载地址与哈希。
+5. 更新 README 中 `<!-- apps:start -->` 与 `<!-- apps:end -->` 之间的软件表。
+6. 可选 `--verify` 本地试装。
+7. `git add`、`git commit -m "feat(bucket): add <name>"`、推送到配置的分支；推送后执行 `scoop update` 同步本机 bucket。
+
+任何一步失败都会回滚本次写入的文件，不会影响仓库其他内容。
+
+## 清理范围
+
+- `clean cache`：`<scoop root>\cache` 下的下载缓存，`--keep N` 保留最近 N 个。
+- `clean apps`：执行 `scoop cleanup *` 删除旧版本目录；预览模式会列出非 current 的版本目录与体积。
+- `clean all`：两者都做。
+- 不会触碰 `persist/`、`shims/` 与 `buckets/` 中的文件。
+
+## 退出码
+
+| 退出码 | 含义 |
+| --- | --- |
+| 0 | 成功 |
+| 1 | 一般错误 |
+| 2 | 用法 / 参数错误 |
+| 3 | 外部工具缺失或执行失败 |
+| 4 | 清单校验或 checkver 失败 |
+| 5 | 网络 / Git / 文件操作失败 |
+
+## 目录结构
+
+```text
+spcli/
+├── cmd/spcli/main.go          # 入口
+├── internal/
+│   ├── cli/                   # cobra 命令
+│   ├── config/                # 配置加载与保存
+│   ├── execx/                 # 外部命令执行（代理注入、日志、流式输出）
+│   ├── scoop/                 # Scoop 路径探测、清单读取、搜索
+│   ├── manifest/              # 清单校验、schema 校验、README 软件表同步
+│   ├── repo/                  # 个人 bucket 仓库的 clone/pull/commit/push 与锁
+│   ├── clean/                 # 缓存与旧版本清理计划
+│   └── ui/                    # 表格、JSON、确认与颜色
+└── go.mod
+```

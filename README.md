@@ -149,7 +149,7 @@ spcli bucket sync
 6. 可选 `--verify` 本地试装。
 7. `git add`、`git commit -m "feat(bucket): add <name>"`、推送到配置的分支；推送后执行 `scoop update` 同步本机 bucket。
 
-`--github` 生成的清单会带 `checkver: "github"` 与按架构的 `autoupdate`（URL、含版本号的 `extract_dir` / `bin` 会替换为 `$version`），后续可由 Excavator 自动维护。目前自动生成支持 `.zip` 和 `.exe`；遇到 `.msi`、`.7z` 或压缩包内没有 `.exe` 时会报错并提示手动编写清单。
+`--github` 生成的清单会带 `checkver: "github"` 与按架构的 `autoupdate`（URL、含版本号的 `extract_dir` / `bin` 会替换为 `$version`），后续可由 Excavator 自动维护；如果 tag 带自定义前缀（例如 `jq-1.8.2`），会自动生成带 `regex` 的 checkver 对象。目前自动生成支持 `.zip` 和 `.exe`；安装器型 `.exe`（Setup/Installer）会被跳过，遇到 `.msi`、`.7z` 或压缩包内没有 `.exe` 时会报错并提示手动编写清单。
 
 任何一步失败都会回滚本次写入的文件，不会影响仓库其他内容。
 

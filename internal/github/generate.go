@@ -82,7 +82,7 @@ type manifestDoc struct {
 	Homepage     string  `json:"homepage"`
 	License      string  `json:"license"`
 	Architecture archSet `json:"architecture"`
-	Checkver     string  `json:"checkver"`
+	Checkver     any     `json:"checkver"`
 	Autoupdate   autoDoc `json:"autoupdate"`
 }
 
@@ -167,7 +167,7 @@ func Generate(client *Client, opts GenerateOptions) (*Generated, error) {
 		entry := selectedAsset{Arch: arch, Asset: a, Hash: hash}
 		switch ext {
 		case ".zip":
-			extractDir, bin, err := inspectZip(localPath, appName, repo.Name)
+			extractDir, bin, err := inspectZip(localPath, appName, repo.Name, a.Name)
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", a.Name, err)
 			}
@@ -309,6 +309,10 @@ func classifyAsset(a Asset, repoName, appName string) (assetCandidate, bool) {
 	if hasAnyToken(tokens, "checksum", "checksums", "sha256", "sha512", "sums", "sig", "asc", "sbom", "pdb", "symbols", "symbol", "source", "src") {
 		return assetCandidate{}, false
 	}
+	// A bare .exe is treated as a portable binary; reject installers.
+	if ext == ".exe" && (strings.Contains(lower, "setup") || hasAnyToken(tokens, "installer", "install")) {
+		return assetCandidate{}, false
+	}
 
 	win := isExplicitWindows(a.Name)
 	other := isOtherPlatform(a.Name)
@@ -409,7 +413,7 @@ func containsAny(s string, subs ...string) bool {
 }
 
 // inspectZip determines extract_dir and the primary executable inside a zip.
-func inspectZip(zipPath, appName, repoName string) (extractDir, bin string, err error) {
+func inspectZip(zipPath, appName, repoName, assetName string) (extractDir, bin string, err error) {
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return "", "", fmt.Errorf("%w: 打开压缩包失败: %v", ErrUnsupported, err)
@@ -468,6 +472,9 @@ func inspectZip(zipPath, appName, repoName string) (extractDir, bin string, err 
 		rel   string
 		score int
 	}
+	assetTokens := nameTokens(strings.ToLower(assetName))
+	appLower := strings.ToLower(appName)
+	repoLower := strings.ToLower(repoName)
 	var exes []exeCandidate
 	for _, f := range relFiles {
 		if !strings.HasSuffix(strings.ToLower(f), ".exe") {
@@ -476,8 +483,15 @@ func inspectZip(zipPath, appName, repoName string) (extractDir, bin string, err 
 		base := path.Base(f)
 		stem := strings.ToLower(strings.TrimSuffix(base, filepath.Ext(base)))
 		score := 0
-		if stem == strings.ToLower(appName) || stem == strings.ToLower(repoName) {
+		switch {
+		case stem == appLower || stem == repoLower:
 			score += 100
+		case len(stem) >= 2 && assetTokens[stem]:
+			// The executable name appears in the release asset name, e.g.
+			// nvim-win64.zip -> bin/nvim.exe.
+			score += 80
+		case len(stem) >= 3 && (strings.Contains(appLower, stem) || strings.Contains(stem, appLower)):
+			score += 40
 		}
 		switch strings.Count(f, "/") {
 		case 0:
@@ -508,6 +522,14 @@ func inspectZip(zipPath, appName, repoName string) (extractDir, bin string, err 
 	return extractDir, exes[0].rel, nil
 }
 
+func tagRegexFromTemplate(tmpl string) string {
+	parts := strings.Split(tmpl, "$version")
+	for i := range parts {
+		parts[i] = regexp.QuoteMeta(parts[i])
+	}
+	return strings.Join(parts, `([0-9][0-9A-Za-z.+-]*)`)
+}
+
 func buildManifest(ref RepoRef, repo *RepoInfo, version, tagTemplate string, entries map[string]selectedAsset) ([]byte, error) {
 	desc := strings.TrimSpace(repo.Description)
 	if desc == "" {
@@ -532,6 +554,15 @@ func buildManifest(ref RepoRef, repo *RepoInfo, version, tagTemplate string, ent
 		Homepage:    homepage,
 		License:     license,
 		Checkver:    "github",
+	}
+	// Scoop's default "checkver": "github" regex only understands tags of the
+	// form 1.2.3 or v1.2.3. For prefixed tags (e.g. jq-1.8.2), emit an explicit
+	// regex so checkver/autoupdate keep working.
+	if tagTemplate != "$version" && tagTemplate != "v$version" && tagTemplate != "V$version" {
+		doc.Checkver = map[string]any{
+			"github": homepage,
+			"regex":  tagRegexFromTemplate(tagTemplate),
+		}
 	}
 
 	for arch, e := range entries {

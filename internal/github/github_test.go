@@ -122,6 +122,18 @@ func TestSelectAssetsNoWindows(t *testing.T) {
 	}
 }
 
+func TestSelectAssetsRejectsInstallers(t *testing.T) {
+	assets := []Asset{
+		{Name: "PowerToysSetup-0.102.3290.0-x64.exe"},
+		{Name: "PowerToysUserSetup-0.102.3290.0-arm64.exe"},
+		{Name: "symbols-x64.zip"},
+	}
+	_, err := selectAssets(assets, "PowerToys", "powertoys")
+	if !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("expected ErrUnsupported, got %v", err)
+	}
+}
+
 func makeZip(t *testing.T, files map[string]string) []byte {
 	t.Helper()
 	var buf bytes.Buffer
@@ -152,7 +164,7 @@ func TestInspectZip(t *testing.T) {
 	}), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	extractDir, bin, err := inspectZip(p1, "demo", "demo")
+	extractDir, bin, err := inspectZip(p1, "demo", "demo", "demo-1.2.3-windows-amd64.zip")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +179,7 @@ func TestInspectZip(t *testing.T) {
 	}), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	extractDir, bin, err = inspectZip(p2, "demo", "demo")
+	extractDir, bin, err = inspectZip(p2, "demo", "demo", "demo-1.2.3-windows-amd64.zip")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,8 +191,26 @@ func TestInspectZip(t *testing.T) {
 	if err := os.WriteFile(p3, makeZip(t, map[string]string{"README.md": "x"}), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := inspectZip(p3, "demo", "demo"); !errors.Is(err, ErrUnsupported) {
+	if _, _, err := inspectZip(p3, "demo", "demo", "demo.zip"); !errors.Is(err, ErrUnsupported) {
 		t.Fatalf("expected ErrUnsupported, got %v", err)
+	}
+}
+
+func TestInspectZipPrefersAssetNamedExe(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "nvim.zip")
+	if err := os.WriteFile(p, makeZip(t, map[string]string{
+		"nvim-win64/bin/tee.exe":  "helper",
+		"nvim-win64/bin/nvim.exe": "main",
+	}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	extractDir, bin, err := inspectZip(p, "neovim", "neovim", "nvim-win64.zip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if extractDir != "nvim-win64" || bin != "bin/nvim.exe" {
+		t.Errorf("got extractDir=%q bin=%q", extractDir, bin)
 	}
 }
 
@@ -255,5 +285,38 @@ func TestGenerateFromGitHub(t *testing.T) {
 	}
 	if !strings.Contains(string(gen.Data), `"checkver": "github"`) {
 		t.Errorf("manifest missing checkver github:\n%s", gen.Data)
+	}
+}
+
+func TestBuildManifestPrefixedTagCheckver(t *testing.T) {
+	data, err := buildManifest(RepoRef{Owner: "jqlang", Repo: "jq"}, &RepoInfo{
+		Name:    "jq",
+		HTMLURL: "https://github.com/jqlang/jq",
+		License: &License{SPDXID: "MIT"},
+	}, "1.8.2", "jq-$version", map[string]selectedAsset{
+		"64bit": {
+			Arch:  "64bit",
+			Asset: Asset{Name: "jq-win64.exe", BrowserDownloadURL: "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-win64.exe"},
+			Hash:  strings.Repeat("a", 64),
+			Bin:   "jq-win64.exe",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	cv, ok := doc["checkver"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected checkver object, got %T: %v", doc["checkver"], doc["checkver"])
+	}
+	if cv["github"] != "https://github.com/jqlang/jq" || cv["regex"] != `jq-([0-9][0-9A-Za-z.+-]*)` {
+		t.Errorf("unexpected checkver: %v", cv)
+	}
+	auto := doc["autoupdate"].(map[string]any)["architecture"].(map[string]any)["64bit"].(map[string]any)
+	if auto["url"] != "https://github.com/jqlang/jq/releases/download/jq-$version/jq-win64.exe" {
+		t.Errorf("autoupdate url = %v", auto["url"])
 	}
 }

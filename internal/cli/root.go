@@ -109,6 +109,10 @@ func newRootCmd() *cobra.Command {
   scoop-sp hold nu                     锁定软件，阻止自动更新
   scoop-sp unhold nu                   解除锁定
   scoop-sp status                      查看可更新的软件
+  scoop-sp prefix nu                   输出已安装软件的路径
+  scoop-sp which nu                    定位 Scoop shim 指向的文件
+  scoop-sp info nu                     查看应用安装状态与本地清单信息
+  scoop-sp bucket list                 列出本机已注册的 bucket
   scoop-sp clean all --dry-run         预览清理计划
   scoop-sp manifest add .\mytool.json  添加清单到个人仓库
   scoop-sp manifest add --github owner/repo  从 GitHub Release 自动生成清单
@@ -140,6 +144,9 @@ func newRootCmd() *cobra.Command {
 		newSearchCmd(),
 		newListCmd(),
 		newStatusCmd(),
+		newPrefixCmd(),
+		newWhichCmd(),
+		newInfoCmd(),
 		newUpdateCmd(),
 		newCleanCmd(),
 		newManifestCmd(),

@@ -7,6 +7,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/aascer39/spcli/internal/execx"
 	"github.com/aascer39/spcli/internal/manifest"
 	"github.com/aascer39/spcli/internal/repo"
 	"github.com/aascer39/spcli/internal/ui"
@@ -145,6 +146,90 @@ func newBucketCmd() *cobra.Command {
 		},
 	}
 
-	cmd.AddCommand(syncCmd, statusCmd)
+	cmd.AddCommand(syncCmd, statusCmd, newBucketListCmd())
+	return cmd
+}
+
+type bucketListRow struct {
+	Name           string `json:"name"`
+	Source         string `json:"source"`
+	Updated        string `json:"updated"`
+	Manifests      int    `json:"manifests"`
+	Git            bool   `json:"git"`
+	Path           string `json:"path"`
+	SourceUnknown  bool   `json:"sourceUnknown,omitempty"`
+	UpdatedUnknown bool   `json:"updatedUnknown,omitempty"`
+}
+
+func newBucketListCmd() *cobra.Command {
+	var official bool
+	cmd := &cobra.Command{
+		Use:         "list",
+		Short:       "列出本机已注册的 bucket（仅读取本地信息）",
+		Args:        cobra.NoArgs,
+		Annotations: map[string]string{"localQuery": "true"},
+		Long: `列出本机已注册的 bucket，输出 Name、Source、Updated 与 Manifests。
+
+仅读取本地信息，不执行 fetch、pull 或 scoop update：
+- Git 仓库的 Source 取 remote.origin.url，Updated 取最后一次提交的作者时间（%aI）；
+- 普通目录的 Source 为本地路径，Updated 为清单目录修改时间；
+- 无法确认来源或更新时间时标记为 unknown，不会用目录时间冒充提交时间；
+- 支持 junction/符号链接指向的现代与旧式 bucket 根目录（含嵌套清单），
+  输出保留原链接路径；不会递归跟随嵌套链接，无法读取的链接会报错。
+
+使用 --official 显式调用官方 scoop bucket list（不支持 --json）。`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if official {
+				if st.jsonOut {
+					return fail(2, fmt.Errorf("--official 不支持 --json"))
+				}
+				if err := st.runner.Stream("scoop", "bucket", "list"); err != nil {
+					return fail(execx.ExitCode(err), fmt.Errorf("scoop bucket list 失败"))
+				}
+				return nil
+			}
+
+			infos, err := st.sc.ListBuckets()
+			if err != nil {
+				return fail(5, err)
+			}
+			rows := make([]bucketListRow, 0, len(infos))
+			table := make([][]string, 0, len(infos))
+			for _, info := range infos {
+				updated := ""
+				if !info.UpdatedUnknown && !info.Updated.IsZero() {
+					updated = info.Updated.Local().Format("2006-01-02 15:04:05")
+				}
+				rows = append(rows, bucketListRow{
+					Name:           info.Name,
+					Source:         info.Source,
+					Updated:        updated,
+					Manifests:      info.Manifests,
+					Git:            info.Git,
+					Path:           info.Path,
+					SourceUnknown:  info.SourceUnknown,
+					UpdatedUnknown: info.UpdatedUnknown,
+				})
+				src := info.Source
+				if info.SourceUnknown || src == "" {
+					src = "unknown"
+				}
+				if updated == "" {
+					updated = "unknown"
+				}
+				table = append(table, []string{info.Name, src, updated, fmt.Sprintf("%d", info.Manifests)})
+			}
+			if st.jsonOut {
+				return ui.JSON(os.Stdout, rows)
+			}
+			if len(table) == 0 {
+				fmt.Println("没有已安装的 bucket")
+				return nil
+			}
+			ui.Table(os.Stdout, []string{"Name", "Source", "Updated", "Manifests"}, table)
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&official, "official", false, "显式调用官方 scoop bucket list")
 	return cmd
 }

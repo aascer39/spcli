@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -23,6 +24,20 @@ func runFakeTool() {
 	if logPath := os.Getenv("SPCLI_FAKE_LOG"); logPath != "" {
 		if f, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
 			fmt.Fprintln(f, strings.TrimSpace(base+" "+strings.Join(os.Args[1:], " ")))
+			_ = f.Close()
+		}
+	}
+	if argvLog := os.Getenv("SPCLI_FAKE_ARGV_LOG"); argvLog != "" {
+		if f, err := os.OpenFile(argvLog, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
+			args := os.Args[1:]
+			if args == nil {
+				args = []string{}
+			}
+			entry, _ := json.Marshal(struct {
+				Tool string   `json:"tool"`
+				Args []string `json:"args"`
+			}{Tool: base, Args: args})
+			fmt.Fprintln(f, string(entry))
 			_ = f.Close()
 		}
 	}
@@ -71,6 +86,7 @@ func installFakeTools(t *testing.T) string {
 	t.Setenv("PATH", binDir)
 	t.Setenv("SPCLI_FAKE_ENABLE", "1")
 	t.Setenv("SPCLI_FAKE_LOG", logPath)
+	t.Setenv("SPCLI_FAKE_ARGV_LOG", logPath+".argv")
 	t.Setenv("SPCLI_FAKE_EXIT", "0")
 	t.Setenv("SPCLI_FAKE_EXIT_SCOOP", "")
 	t.Setenv("SPCLI_FAKE_EXIT_GIT", "")
@@ -91,6 +107,34 @@ func readFakeCalls(t *testing.T, logPath string) []string {
 		return nil
 	}
 	return strings.Split(text, "\n")
+}
+
+type fakeArgvCall struct {
+	Tool string   `json:"tool"`
+	Args []string `json:"args"`
+}
+
+func readFakeArgvCalls(t *testing.T, logPath string) []fakeArgvCall {
+	t.Helper()
+	data, err := os.ReadFile(logPath + ".argv")
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		t.Fatal(err)
+	}
+	var calls []fakeArgvCall
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var call fakeArgvCall
+		if err := json.Unmarshal([]byte(line), &call); err != nil {
+			t.Fatalf("invalid fake argv log line %q: %v", line, err)
+		}
+		calls = append(calls, call)
+	}
+	return calls
 }
 
 func setupCLIEnv(t *testing.T, root string) string {

@@ -21,24 +21,26 @@
 
 ## 1. 本地读取与状态
 
-- [ ] 修改 `internal/cli/root.go`、`internal/scoop/{scoop,status}.go`，在 `internal/scoop/apps.go` 提取 `(*Scoop).ListApps() ([]InstalledApp, error)` 与 status 共用的应用发现、版本和安装信息读取。兼容 BOM、旧文件名、global、NO_JUNCTION、portable 配置及 ROOT_PATH，尊重显式 root。
-- [ ] `internal/scoop/status_test.go` 和 CLI 测试覆盖：有 `bucket/` 时仅递归查其中清单，仅剩 `deprecated/` 时标 deprecated + removed；旧布局根目录仍可用；主 apps 目录不可读不能报正常，缺省全局目录不存在可接受。损坏元数据、解析/网络失败区别于确认移除。保留 held 过滤和版本规则。
-- [ ] `internal/cli/status.go` 增加 `--offline`：跳过 Git 和远程/UNC 清单，标为 unknown；`--local` 仅跳过 Git。`--json` 保持机器可读，异常可见且不混入提示。禁止远程检查失败报 up to date。替身验证无子进程和网络请求。
+- [x] 修改 `internal/cli/root.go`、`internal/scoop/{scoop,status}.go`，在 `internal/scoop/apps.go` 提取 `(*Scoop).ListApps() ([]InstalledApp, error)` 与 status 共用的应用发现、版本和安装信息读取。兼容 BOM、旧文件名、global、NO_JUNCTION、portable 配置及 ROOT_PATH，尊重显式 root。
+- [x] `internal/scoop/status_test.go` 和 CLI 测试覆盖：有 `bucket/` 时仅递归查其中清单，仅剩 `deprecated/` 时标 deprecated + removed；旧布局根目录仍可用；主 apps 目录不可读不能报正常，缺省全局目录不存在可接受。损坏元数据、解析/网络失败区别于确认移除。保留 held 过滤和版本规则。
+- [x] `internal/cli/status.go` 增加 `--offline`：跳过 Git 和远程/UNC 清单，标为 unknown；`--local` 仅跳过 Git。`--json` 保持机器可读，异常可见且不混入提示。禁止远程检查失败报 up to date。替身验证无子进程和网络请求。
 
 ## 2. 原生 list 与显式回退
 
-- [ ] 将 `internal/cli/install.go` 的 `newListCmd()` 移至 `internal/cli/list.go`，支持 `list [query]`（不区分大小写的 Go 正则，无效表达式退出 2）、`--json`（数组，空为 `[]`）、`--outdated`（筛本地 Outdated，不调用 git fetch）。列出 Name/Version/Source/Updated/Info，保留 global、held、deprecated、失败、架构和自动生成来源信息。
-- [ ] `list/status/search --official` 显式调用官方对应命令，保留官方退出码与支持的参数，禁止拼接 shell 字符串。对 `--json`、`--offline` 等不支持的组合返回用法错误。默认不自动回退。测试 `internal/cli` 查询、错误、参数转发、退出码与 JSON。
+- [x] 将 `internal/cli/install.go` 的 `newListCmd()` 移至 `internal/cli/list.go`，支持 `list [query]`（不区分大小写的 Go 正则，无效表达式退出 2）、`--json`（数组，空为 `[]`）、`--outdated`（筛本地 Outdated，不调用 git fetch）。列出 Name/Version/Source/Updated/Info，保留 global、held、deprecated、失败、架构和自动生成来源信息。
+- [x] `list/status/search --official` 显式调用官方对应命令，保留官方退出码与支持的参数，禁止拼接 shell 字符串。对 `--json`、`--offline` 等不支持的组合返回用法错误。默认不自动回退。测试 `internal/cli` 查询、错误、参数转发、退出码与 JSON。
 
 ## 3. 搜索与验证
 
-- [ ] 优化 `internal/scoop/scoop.go` 中 `Search`：按文件名先筛，只解析名称候选；若没有有效命中，再扫描描述。保持排序、bucket 过滤、描述上限和损坏文件处理。`internal/scoop/scoop_test.go` 添加回归测试和 benchmark。
-- [ ] `.github/workflows/ci.yml` 保留 Ubuntu 并加 Windows。用隔离 fixture 补 Windows junction 测试及可选、只读的官方结构化差异测试，无法执行时明确跳过及原因。更新 `README.md` 帮助、回退限制与验证步骤。
-- [ ] 运行 `gofmt`（仅改动的 Go 文件）、`go test -count=1 ./...`、`go vet ./...`、`go build ./...`。委派方独立复核 diff，验证输出、错误路径和是否误调外部命令。报告未测项；不修改版本号、不提交。
+- [x] 优化 `internal/scoop/scoop.go` 中 `Search`：按文件名先筛，只解析名称候选；若没有有效命中，再扫描描述。保持排序、bucket 过滤、描述上限和损坏文件处理。`internal/scoop/scoop_test.go` 添加回归测试和 benchmark。
+- [x] `.github/workflows/ci.yml` 保留 Ubuntu 并加 Windows。用隔离 fixture 补 Windows junction 测试及可选、只读的官方结构化差异测试，无法执行时明确跳过及原因。更新 `README.md` 帮助、回退限制与验证步骤。
+- [x] 运行 `gofmt`（仅改动的 Go 文件）、`go test -count=1 ./...`、`go vet ./...`、`go build ./...`。委派方独立复核 diff，验证输出、错误路径和是否误调外部命令。报告未测项；不修改版本号、不提交。
 
 ## 后续批次
 
 以下为下一阶段建议，四个命令均未在首批实现。继续由 Go 处理本地查询，官方 Scoop 负责安装、更新和卸载。建议一次交付一个命令，先核对官方行为和实际耗时，再决定是否扩大支持范围。
+
+> 进度（2026-12-21）：`prefix`、`bucket list`、`which`、`info` 已实现并通过测试。
 
 | 优先级 | 拟新增命令 | 用户需求 | 排序依据 |
 | --- | --- | --- | --- |

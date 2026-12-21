@@ -28,6 +28,28 @@ func stripBOM(data []byte) []byte {
 	return bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
 }
 
+// isUNCPath detects UNC paths in either slash spelling before any path
+// cleaning can collapse a leading "//" into a single slash.
+func isUNCPath(p string) bool {
+	if len(p) < 2 {
+		return false
+	}
+	isSlash := func(b byte) bool { return b == '/' || b == '\\' }
+	return isSlash(p[0]) && isSlash(p[1])
+}
+
+// IsUNCPath reports whether p starts with a UNC prefix in either slash
+// spelling. It must be called before cleaning the path.
+func IsUNCPath(p string) bool { return isUNCPath(p) }
+
+func cleanRootPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" || isUNCPath(p) {
+		return p
+	}
+	return filepath.Clean(p)
+}
+
 // DetectRoot finds the Scoop root without spawning a process when possible:
 // explicit config first, then $SCOOP, then the shim location on PATH
 // (<root>\shims\scoop.*), then ~/scoop, and only finally `scoop prefix scoop`.
@@ -65,13 +87,13 @@ func DetectRoot(r *execx.Runner, configured string) string {
 // ~/scoop.
 func DetectRootLocal(configured string) string {
 	if strings.TrimSpace(configured) != "" {
-		return filepath.Clean(configured)
+		return cleanRootPath(configured)
 	}
 	if p := strings.TrimSpace(os.Getenv("SCOOP")); p != "" {
-		return filepath.Clean(p)
+		return cleanRootPath(p)
 	}
 	if p := configString(readScoopConfig(), "root_path"); p != "" {
-		return filepath.Clean(p)
+		return cleanRootPath(p)
 	}
 	if root, ok := rootFromShim(); ok {
 		return root
@@ -88,7 +110,7 @@ func DetectRootLocal(configured string) string {
 
 func (s *Scoop) effectiveRoot() string {
 	if strings.TrimSpace(s.Root) != "" {
-		return filepath.Clean(s.Root)
+		return cleanRootPath(s.Root)
 	}
 	return DetectRootLocal("")
 }
@@ -110,8 +132,11 @@ func rootFromShim() (string, bool) {
 }
 
 func isScoopRoot(dir string) bool {
+	if isUNCPath(dir) {
+		return false
+	}
 	for _, sub := range []string{"apps", "buckets"} {
-		if st, err := os.Stat(filepath.Join(dir, sub)); err == nil && st.IsDir() {
+		if st, err := localStat(filepath.Join(dir, sub)); err == nil && st.IsDir() {
 			return true
 		}
 	}
@@ -128,7 +153,7 @@ func (s *Scoop) AppsDir() string              { return filepath.Join(s.Root, "ap
 func (s *Scoop) ManifestsDir(bucket string) string {
 	dir := s.BucketDir(bucket)
 	sub := filepath.Join(dir, "bucket")
-	if st, err := os.Stat(sub); err == nil && st.IsDir() {
+	if st, err := localStat(sub); err == nil && st.IsDir() {
 		return sub
 	}
 	return dir
@@ -242,7 +267,7 @@ func readScoopConfig() map[string]any {
 		}
 		configHome = filepath.Join(home, ".config")
 	}
-	data, err := os.ReadFile(filepath.Join(configHome, "scoop", "config.json"))
+	data, err := localReadFile(filepath.Join(configHome, "scoop", "config.json"))
 	if err != nil {
 		return nil
 	}
@@ -250,10 +275,11 @@ func readScoopConfig() map[string]any {
 }
 
 // readScoopConfigForRoot prefers the portable <root>/config.json for native
-// queries and falls back to the XDG config.
+// queries and falls back to the XDG config. UNC roots are skipped before any
+// filesystem access so proxy initialization never touches a network share.
 func readScoopConfigForRoot(root string) map[string]any {
-	if strings.TrimSpace(root) != "" {
-		if data, err := os.ReadFile(filepath.Join(root, "config.json")); err == nil {
+	if strings.TrimSpace(root) != "" && !isUNCPath(root) {
+		if data, err := localReadFile(filepath.Join(root, "config.json")); err == nil {
 			if cfg := parseScoopConfig(data); cfg != nil {
 				return cfg
 			}

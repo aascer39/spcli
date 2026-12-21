@@ -3,6 +3,7 @@ package scoop
 import (
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -257,7 +258,7 @@ func (s *Scoop) loadStatusManifest(app InstalledApp, ctx statusContext) ([]byte,
 			}
 			return data, manifestOK, nil
 		}
-		data, err := os.ReadFile(app.URL)
+		data, err := localReadFile(app.URL)
 		if err != nil {
 			if os.IsNotExist(err) {
 				return nil, manifestMissing, nil
@@ -277,7 +278,7 @@ func (s *Scoop) loadBucketManifest(bucket, app string) ([]byte, manifestState, e
 	if !found {
 		return nil, manifestMissing, nil
 	}
-	data, err := os.ReadFile(p)
+	data, err := localReadFile(p)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, manifestMissing, nil
@@ -288,7 +289,7 @@ func (s *Scoop) loadBucketManifest(bucket, app string) ([]byte, manifestState, e
 }
 
 func isUNCManifestPath(u string) bool {
-	return strings.HasPrefix(u, `\\`) || strings.HasPrefix(u, "//")
+	return isUNCPath(u)
 }
 
 func isHTTPManifestURL(u string) bool {
@@ -381,12 +382,12 @@ func parseDepends(raw json.RawMessage) []string {
 
 func hasDeprecatedManifest(bucketDir, app string) bool {
 	depDir := filepath.Join(bucketDir, "deprecated")
-	if st, err := os.Stat(depDir); err != nil || !st.IsDir() {
+	if st, err := localStat(depDir); err != nil || !st.IsDir() {
 		return false
 	}
 	name := sanitaryPath(app) + ".json"
 	found := false
-	_ = filepath.WalkDir(depDir, func(_ string, d fs.DirEntry, err error) error {
+	_ = localWalkDir(depDir, func(_ string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
@@ -400,10 +401,13 @@ func hasDeprecatedManifest(bucketDir, app string) bool {
 }
 
 func (s *Scoop) findManifestFileChecked(bucket, app string) (string, bool, error) {
+	if isUNCPath(bucket) {
+		return "", false, fmt.Errorf("UNC 清单路径默认不访问: %s", bucket)
+	}
 	dir := s.BucketDir(bucket)
-	st, err := os.Stat(dir)
+	st, err := localStat(dir)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			return "", false, nil
 		}
 		return "", false, err
@@ -411,16 +415,17 @@ func (s *Scoop) findManifestFileChecked(bucket, app string) (string, bool, error
 	if !st.IsDir() {
 		return "", false, nil
 	}
+	manifestsDir, err := s.manifestsDirChecked(bucket)
+	if err != nil {
+		return "", false, err
+	}
 	name := sanitaryPath(app) + ".json"
-	modern := filepath.Join(dir, "bucket")
-	if mst, merr := os.Stat(modern); merr == nil && mst.IsDir() {
-		if cand := filepath.Join(modern, name); fileExists(cand) {
+	if samePath(manifestsDir, filepath.Join(dir, "bucket")) {
+		if cand := filepath.Join(manifestsDir, name); fileExists(cand) {
 			return cand, true, nil
 		}
-		p, err := findManifestInTree(modern, name, map[string]bool{".git": true})
+		p, err := findManifestInTree(manifestsDir, name, map[string]bool{".git": true})
 		return p, p != "", err
-	} else if merr != nil && !os.IsNotExist(merr) {
-		return "", false, merr
 	}
 	// Legacy layout: manifests live in the bucket root. Prefer the direct file
 	// and avoid treating deprecated/ manifests as active.
@@ -432,13 +437,13 @@ func (s *Scoop) findManifestFileChecked(bucket, app string) (string, bool, error
 }
 
 func fileExists(path string) bool {
-	st, err := os.Stat(path)
+	st, err := localStat(path)
 	return err == nil && !st.IsDir()
 }
 
 func findManifestInTree(root, name string, skip map[string]bool) (string, error) {
 	result := ""
-	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	err := walkRootNoFollowLinks(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}

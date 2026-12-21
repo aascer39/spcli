@@ -752,6 +752,76 @@ func strconvQuote(s string) string {
 	return string(b)
 }
 
+func TestStatusDanglingModernBucketLinkDoesNotFallBackToLegacy(t *testing.T) {
+	isolateScoopEnv(t)
+	root := t.TempDir()
+	bucketDir := filepath.Join(root, "buckets", "main")
+	legacyManifest := filepath.Join(bucketDir, "foo.json")
+	writeFile(t, legacyManifest, `{"version":"9.9.9"}`)
+
+	// A dangling modern <bucket>/bucket link must be an error, not a reason to
+	// fall back to the legacy manifest in the bucket root.
+	createDanglingDirLink(t, filepath.Join(bucketDir, "bucket"), filepath.Join(root, "missing-bucket-target"))
+
+	writeFile(t, filepath.Join(root, "apps", "foo", "current", "scoop-manifest.json"), `{"version":"1.0"}`)
+	writeFile(t, filepath.Join(root, "apps", "foo", "1.0", "scoop-install.json"), `{"bucket":"main"}`)
+
+	origRead := localReadFile
+	t.Cleanup(func() { localReadFile = origRead })
+	var readLegacy atomic.Bool
+	localReadFile = func(p string) ([]byte, error) {
+		if samePath(p, legacyManifest) {
+			readLegacy.Store(true)
+		}
+		return origRead(p)
+	}
+
+	s := &Scoop{Root: root}
+	statuses, err := s.ListStatuses(StatusOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]AppStatus{}
+	for _, st := range statuses {
+		byName[st.Name] = st
+	}
+	st := byName["foo"]
+	if !st.Unknown || st.Error == "" || st.Removed || st.Outdated || st.LatestVersion != "1.0" {
+		t.Errorf("foo = %+v, want unknown with error and no legacy fallback", st)
+	}
+	if readLegacy.Load() {
+		t.Errorf("legacy manifest %s was read despite dangling modern bucket link", legacyManifest)
+	}
+	if info := s.Info("foo"); info.ManifestStatus != "error" || info.ManifestError == "" || info.ManifestVersion != "" {
+		t.Errorf("Info(foo) = %+v, want manifest error consistent with status", info)
+	}
+}
+
+func createDanglingDirLink(t *testing.T, link, target string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" {
+		// mklink /J works without elevation; create a real target first, then
+		// remove it so the junction becomes dangling.
+		if err := os.MkdirAll(target, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput()
+		if err != nil {
+			t.Fatalf("mklink /J failed: %v\n%s", err, out)
+		}
+		if err := os.Remove(target); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestWindowsJunctionFixture(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Windows junction fixture test requires Windows (mklink /J)")

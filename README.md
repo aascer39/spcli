@@ -45,7 +45,7 @@ sp version          # 清单的 post_install 会自动写入 PowerShell 别名�
 需要 Go 1.27+（Windows）。
 
 ```pwsh
-go build -trimpath -ldflags "-s -w -X github.com/aascer39/spcli/internal/cli.Version=0.1.7" -o bin/scoop-sp.exe ./cmd/scoop-sp
+go build -trimpath -ldflags "-s -w -X github.com/aascer39/spcli/internal/cli.Version=0.1.8" -o bin/scoop-sp.exe ./cmd/scoop-sp
 ```
 
 运行测试：

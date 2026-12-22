@@ -10,6 +10,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/aascer39/spcli/internal/github"
+	"github.com/aascer39/spcli/internal/manifest"
 	"github.com/aascer39/spcli/internal/selfupdate"
 	"github.com/aascer39/spcli/internal/ui"
 )
@@ -198,4 +199,55 @@ func findReleaseAsset(assets []github.Asset, name string) (github.Asset, bool) {
 func looksLikeScoopInstall(path string) bool {
 	norm := strings.ToLower(strings.ReplaceAll(path, `\`, "/"))
 	return strings.Contains(norm, "/apps/scoop-sp/")
+}
+
+// personalBucketScoopSPVersion returns the newest scoop-sp version declared in
+// the managed personal bucket, checking both the local bucket clone and the
+// bucket registered in Scoop.
+func personalBucketScoopSPVersion() string {
+	personal := strings.TrimSpace(st.cfg.Bucket.Name)
+	if personal == "" {
+		return ""
+	}
+	var paths []string
+	if st.repo != nil && strings.TrimSpace(st.repo.Dir) != "" {
+		paths = append(paths, filepath.Join(st.repo.Dir, "bucket", "scoop-sp.json"))
+	}
+	if p, ok := st.sc.ManifestPath(personal, "scoop-sp"); ok {
+		paths = append(paths, p)
+	}
+	best := ""
+	for _, p := range paths {
+		meta, err := manifest.ReadMeta(p)
+		if err != nil {
+			continue
+		}
+		v := selfupdate.NormalizeVersion(meta.Version)
+		if v == "" {
+			continue
+		}
+		if best == "" || selfupdate.IsNewer(v, best) {
+			best = v
+		}
+	}
+	return best
+}
+
+// maybeAutoSelfUpdate runs after `scoop-sp update`. When the managed personal
+// bucket declares a newer scoop-sp than the running version, it self-updates
+// and warns without failing the update command if that fails.
+func maybeAutoSelfUpdate() {
+	bucketVersion := personalBucketScoopSPVersion()
+	if bucketVersion == "" {
+		return
+	}
+	if !selfupdate.IsNewer(bucketVersion, Version) {
+		return
+	}
+	fmt.Printf("检测到 %s bucket 中的 scoop-sp %s 比当前版本 %s 新，正在自我更新...\n",
+		st.cfg.Bucket.Name, bucketVersion, Version)
+	if err := runSelfUpdate(false, true); err != nil {
+		fmt.Fprintf(os.Stderr, "  %s 自我更新失败（稍后可运行 scoop-sp self-update）: %v\n",
+			ui.Yellow(st.color, "!"), err)
+	}
 }

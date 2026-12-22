@@ -34,6 +34,10 @@
 - 文本：报告当前/最新版本、是否有更新、已更新到的版本与路径、Scoop 路径提示、遗留 `.old` 说明。
 - `--json`：`{current, latest, available, updated, asset?, path, note?}`，stdout 只输出 JSON。
 
+## 与 `scoop-sp update` 的联动
+
+`scoop-sp update`（含 `--all` 和指定应用）成功执行 `scoop update` 后，检查管理的个人 bucket 仓库本地 clone 与 Scoop bucket 目录中的 `bucket/scoop-sp.json`，取较新的清单版本；若比当前版本新，则自动执行自我更新（等同 `self-update --yes`），失败只打印警告且不影响 `update` 的退出码。
+
 ## 退出码
 
 | 退出码 | 场景 |

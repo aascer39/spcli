@@ -340,6 +340,148 @@ func TestSelfUpdateCancelsInNonInteractiveMode(t *testing.T) {
 	}
 }
 
+func appendBucketLocalPath(t *testing.T, cfg, localPath string) {
+	t.Helper()
+	f, err := os.OpenFile(cfg, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fmt.Fprintf(f, "\n[bucket]\nlocal_path = %q\n", localPath); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUpdateTriggersSelfUpdateFromPersonalBucket(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		args      []string
+		wantCalls []string
+		inScoop   bool
+	}{
+		{name: "all-flag-local-repo", args: []string{"update", "--all"}, wantCalls: []string{"scoop config proxy", "scoop update *"}},
+		{name: "star-arg-scoop-bucket", args: []string{"update", "*"}, wantCalls: []string{"scoop config proxy", "scoop update *"}, inScoop: true},
+		{name: "no-args", args: []string{"update"}, wantCalls: []string{"scoop config proxy", "scoop update"}, inScoop: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logPath := installFakeTools(t)
+			root := t.TempDir()
+			cfg := setupCLIEnv(t, root)
+			repoDir := t.TempDir()
+			appendBucketLocalPath(t, cfg, repoDir)
+			manifestPath := filepath.Join(repoDir, "bucket", "scoop-sp.json")
+			if tc.inScoop {
+				manifestPath = filepath.Join(root, "buckets", "aascer", "bucket", "scoop-sp.json")
+			}
+			writeCLIFile(t, manifestPath, `{"version":"0.1.10"}`)
+			exePath := filepath.Join(t.TempDir(), "scoop-sp.exe")
+			if err := os.WriteFile(exePath, []byte("MZold"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			srv := newSelfUpdateServer(t, "v0.1.10", "amd64", "MZnew-binary")
+			useSelfUpdateEnv(t, srv.server.URL, exePath, "windows", "amd64", "0.1.9")
+
+			stdout, stderr, code := runCLI(t, append([]string{"--config", cfg}, tc.args...)...)
+			if code != 0 {
+				t.Fatalf("code = %d, stdout=%s stderr=%s", code, stdout, stderr)
+			}
+			if got := readExe(t, exePath); got != "MZnew-binary" {
+				t.Errorf("exe = %q, want new binary", got)
+			}
+			if !strings.Contains(stdout, "自我更新") {
+				t.Errorf("stdout missing self-update notice:\n%s", stdout)
+			}
+			if calls := readFakeCalls(t, logPath); strings.Join(calls, ",") != strings.Join(tc.wantCalls, ",") {
+				t.Errorf("calls = %v, want %v", calls, tc.wantCalls)
+			}
+		})
+	}
+}
+
+func TestUpdateSkipsSelfUpdateWhenBucketNotNewer(t *testing.T) {
+	installFakeTools(t)
+	root := t.TempDir()
+	cfg := setupCLIEnv(t, root)
+	repoDir := t.TempDir()
+	appendBucketLocalPath(t, cfg, repoDir)
+	writeCLIFile(t, filepath.Join(repoDir, "bucket", "scoop-sp.json"), `{"version":"0.1.9"}`)
+	exePath := filepath.Join(t.TempDir(), "scoop-sp.exe")
+	if err := os.WriteFile(exePath, []byte("MZold"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srv := newSelfUpdateServer(t, "v0.1.10", "amd64", "MZnew-binary")
+	useSelfUpdateEnv(t, srv.server.URL, exePath, "windows", "amd64", "0.1.9")
+
+	stdout, stderr, code := runCLI(t, "--config", cfg, "update", "--all")
+	if code != 0 {
+		t.Fatalf("code = %d, stdout=%s stderr=%s", code, stdout, stderr)
+	}
+	if srv.apiHits.Load() != 0 {
+		t.Errorf("self-update API called: %d", srv.apiHits.Load())
+	}
+	if got := readExe(t, exePath); got != "MZold" {
+		t.Errorf("exe changed: %q", got)
+	}
+	if strings.Contains(stdout, "自我更新") {
+		t.Errorf("unexpected self-update notice:\n%s", stdout)
+	}
+}
+
+func TestUpdateSkipsSelfUpdateWithoutManifest(t *testing.T) {
+	installFakeTools(t)
+	root := t.TempDir()
+	cfg := setupCLIEnv(t, root)
+	repoDir := t.TempDir()
+	appendBucketLocalPath(t, cfg, repoDir)
+	exePath := filepath.Join(t.TempDir(), "scoop-sp.exe")
+	if err := os.WriteFile(exePath, []byte("MZold"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srv := newSelfUpdateServer(t, "v0.1.10", "amd64", "MZnew-binary")
+	useSelfUpdateEnv(t, srv.server.URL, exePath, "windows", "amd64", "0.1.9")
+
+	stdout, stderr, code := runCLI(t, "--config", cfg, "update", "--all")
+	if code != 0 {
+		t.Fatalf("code = %d, stdout=%s stderr=%s", code, stdout, stderr)
+	}
+	if srv.apiHits.Load() != 0 {
+		t.Errorf("self-update API called: %d", srv.apiHits.Load())
+	}
+	if got := readExe(t, exePath); got != "MZold" {
+		t.Errorf("exe changed: %q", got)
+	}
+}
+
+func TestUpdateSelfUpdateFailureWarnsAndContinues(t *testing.T) {
+	installFakeTools(t)
+	root := t.TempDir()
+	cfg := setupCLIEnv(t, root)
+	repoDir := t.TempDir()
+	appendBucketLocalPath(t, cfg, repoDir)
+	writeCLIFile(t, filepath.Join(repoDir, "bucket", "scoop-sp.json"), `{"version":"0.1.10"}`)
+	exePath := filepath.Join(t.TempDir(), "scoop-sp.exe")
+	if err := os.WriteFile(exePath, []byte("MZold"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srv := newSelfUpdateServer(t, "v0.1.10", "amd64", "MZnew-binary")
+	srv.sums = fmt.Sprintf("%s  %s\n", strings.Repeat("0", 64), srv.zipName)
+	useSelfUpdateEnv(t, srv.server.URL, exePath, "windows", "amd64", "0.1.9")
+
+	stdout, stderr, code := runCLI(t, "--config", cfg, "update", "--all")
+	if code != 0 {
+		t.Fatalf("code = %d, want 0; stdout=%s stderr=%s", code, stdout, stderr)
+	}
+	if !strings.Contains(stderr, "自我更新失败") {
+		t.Errorf("stderr missing self-update warning:\n%s", stderr)
+	}
+	if got := readExe(t, exePath); got != "MZold" {
+		t.Errorf("exe changed after failed self-update: %q", got)
+	}
+}
+
 func TestSelfUpdateScoopInstallNoteAndStaleOld(t *testing.T) {
 	installFakeTools(t)
 	root := t.TempDir()

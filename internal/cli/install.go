@@ -161,7 +161,10 @@ func newUpdateCmd() *cobra.Command {
 		Long: `更新命令：
   scoop-sp update            更新 Scoop 本身与所有 bucket 清单
   scoop-sp update --all      更新所有已安装软件
-  scoop-sp update nu uv      更新指定软件`,
+  scoop-sp update nu uv      更新指定软件
+
+如果个人 bucket（本地仓库或 Scoop bucket 目录）中的 scoop-sp 版本比当前新，
+更新完成后会自动执行 scoop-sp 自我更新；失败只打印警告。`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			var scoopArgs []string
 			switch {
@@ -175,6 +178,7 @@ func newUpdateCmd() *cobra.Command {
 			if err := st.runner.Stream("scoop", scoopArgs...); err != nil {
 				return fail(execx.ExitCode(err), fmt.Errorf("scoop update 失败"))
 			}
+			maybeAutoSelfUpdate()
 			return nil
 		},
 	}

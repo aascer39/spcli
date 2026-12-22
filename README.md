@@ -313,7 +313,8 @@ scoop-sp self-update --yes --json # 输出 JSON
 - 已是最新时退出码 0，不下载资产。`--check` 只检查不下载；`--json` 不弹确认，未加 `--yes` 时等同检查；非交互终端未加 `--yes` 时取消。
 - 若 exe 位于 Scoop 的 `apps\scoop-sp\` 下，更新后会提示可运行 `scoop update scoop-sp` 同步 Scoop 的版本记录。
 - `--json` 输出 `{current, latest, available, updated, asset?, path, note?}`。平台不支持退出码 1，网络/校验/解压/替换失败退出码 5。
-- 现有 `scoop-sp update` 仍只转发 `scoop update`，不会触发自我更新。
+- `scoop-sp update`（含 `--all` 和指定应用）成功执行 `scoop update` 后，会检查管理的个人 bucket 仓库本地 clone 与 Scoop bucket 目录中的 `bucket/scoop-sp.json`；任一处的版本比当前版本新时自动执行自我更新，失败只打印警告、不影响原命令退出码。
+- 现有 `scoop-sp update` 的其余行为不变：仍只转发 `scoop update`，不会更新其他软件。
 
 ## 退出码
 

@@ -26,13 +26,13 @@ func TestGitRefSHA(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(gitDir, "packed-refs"), []byte(packedContent), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if got := gitRefSHA(gitDir, "refs/heads/master"); got != loose {
+	if got := scoop.GitRefSHA(gitDir, "refs/heads/master"); got != loose {
 		t.Errorf("loose ref = %q, want %q", got, loose)
 	}
-	if got := gitRefSHA(gitDir, "refs/remotes/origin/master"); got != packed {
+	if got := scoop.GitRefSHA(gitDir, "refs/remotes/origin/master"); got != packed {
 		t.Errorf("packed ref = %q, want %q", got, packed)
 	}
-	if got := gitRefSHA(gitDir, "refs/heads/missing"); got != "" {
+	if got := scoop.GitRefSHA(gitDir, "refs/heads/missing"); got != "" {
 		t.Errorf("missing ref = %q, want empty", got)
 	}
 }
@@ -227,6 +227,109 @@ func TestStatusFetchFailureClassification(t *testing.T) {
 	}
 }
 
+func TestStatusAutoUpdatesOutdatedBuckets(t *testing.T) {
+	root := t.TempDir()
+	cfg := setupCLIEnv(t, root)
+	logPath := installFakeTools(t)
+	sha1 := strings.Repeat("1", 40)
+	sha2 := strings.Repeat("2", 40)
+
+	writeStatusRepo(t, filepath.Join(root, "apps", "scoop", "current"), "ref: refs/heads/master", "master", sha1, sha1)
+	writeStatusRepo(t, filepath.Join(root, "buckets", "main"), "ref: refs/heads/master", "master", sha1, sha2)
+	stubStatusGit(t, func(dir string, args ...string) (string, error) {
+		if len(args) == 0 {
+			return "", errors.New("empty git command")
+		}
+		switch args[0] {
+		case "fetch":
+			return "", nil
+		case "log":
+			return sha2 + "\n", nil
+		}
+		return "", errors.New("unexpected git command")
+	})
+
+	// JSON mode stays side-effect free and only reports the outdated flag.
+	stdout, stderr, code := runCLI(t, "--config", cfg, "status", "--json")
+	if code != 0 {
+		t.Fatalf("json code = %d, stdout=%s stderr=%s", code, stdout, stderr)
+	}
+	if calls := readFakeCalls(t, logPath); len(calls) != 0 {
+		t.Fatalf("json status spawned subprocesses: %v", calls)
+	}
+	var payload struct {
+		Remote struct {
+			BucketsOutdated bool `json:"bucketsOutdated"`
+		} `json:"remote"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &payload); err != nil {
+		t.Fatalf("stdout is not valid JSON: %v\n%s", err, stdout)
+	}
+	if !payload.Remote.BucketsOutdated {
+		t.Errorf("remote = %+v, want bucketsOutdated", payload.Remote)
+	}
+
+	// Human mode updates Scoop/buckets directly instead of warning.
+	humanOut, humanErr, code := runCLI(t, "--config", cfg, "status")
+	if code != 0 {
+		t.Fatalf("human code = %d, stdout=%s stderr=%s", code, humanOut, humanErr)
+	}
+	calls := readFakeCalls(t, logPath)
+	if len(calls) != 1 || calls[0] != "scoop update" {
+		t.Fatalf("calls = %v, want [scoop update]", calls)
+	}
+	if !strings.Contains(humanOut, "已更新") {
+		t.Errorf("stdout missing update confirmation:\n%s", humanOut)
+	}
+	if strings.Contains(humanOut+humanErr, "out of date") || strings.Contains(humanOut+humanErr, "WARN") {
+		t.Errorf("output still warns instead of updating:\nstdout=%s\nstderr=%s", humanOut, humanErr)
+	}
+}
+
+func TestStatusAutoUpdateFailureFallsBackToWarning(t *testing.T) {
+	root := t.TempDir()
+	cfg := setupCLIEnv(t, root)
+	logPath := installFakeTools(t)
+	t.Setenv("SPCLI_FAKE_EXIT_SCOOP", "7")
+	sha1 := strings.Repeat("1", 40)
+	sha2 := strings.Repeat("2", 40)
+
+	writeStatusRepo(t, filepath.Join(root, "apps", "scoop", "current"), "ref: refs/heads/master", "master", sha1, sha1)
+	writeStatusRepo(t, filepath.Join(root, "buckets", "main"), "ref: refs/heads/master", "master", sha1, sha2)
+	writeCLIFile(t, filepath.Join(root, "buckets", "main", "bucket", "app.json"), `{"version":"2.0"}`)
+	writeCLIFile(t, filepath.Join(root, "apps", "app", "current", "scoop-manifest.json"), `{"version":"1.0"}`)
+	writeCLIFile(t, filepath.Join(root, "apps", "app", "1.0", "scoop-install.json"), `{"bucket":"main"}`)
+	stubStatusGit(t, func(dir string, args ...string) (string, error) {
+		if len(args) == 0 {
+			return "", errors.New("empty git command")
+		}
+		switch args[0] {
+		case "fetch":
+			return "", nil
+		case "log":
+			return sha2 + "\n", nil
+		}
+		return "", errors.New("unexpected git command")
+	})
+
+	humanOut, humanErr, code := runCLI(t, "--config", cfg, "status")
+	if code != 0 {
+		t.Fatalf("human code = %d, stdout=%s stderr=%s", code, humanOut, humanErr)
+	}
+	if calls := readFakeCalls(t, logPath); len(calls) != 1 || calls[0] != "scoop update" {
+		t.Fatalf("calls = %v, want exactly one scoop update without retry", calls)
+	}
+	if !strings.Contains(humanErr, "自动 scoop update 失败") {
+		t.Errorf("stderr missing auto update failure:\n%s", humanErr)
+	}
+	if !strings.Contains(humanOut, "out of date") {
+		t.Errorf("stdout missing fallback warning:\n%s", humanOut)
+	}
+	if !strings.Contains(humanOut, "2.0") {
+		t.Errorf("stdout missing local status from existing manifest:\n%s", humanOut)
+	}
+}
+
 func TestStatusMixedReposDeterministicSafeErrors(t *testing.T) {
 	root := t.TempDir()
 	cfg := setupCLIEnv(t, root)
@@ -260,7 +363,7 @@ func TestStatusMixedReposDeterministicSafeErrors(t *testing.T) {
 			case "fetch":
 				return "", nil
 			case "log":
-				return "abc123 update\n", nil
+				return sha2 + "\n", nil
 			}
 		case alphaDir:
 			if args[0] == "fetch" {

@@ -90,7 +90,7 @@ func (s *Scoop) Info(spec string) InfoResult {
 		if !st.IsDir() {
 			continue
 		}
-		a := s.readInstalledApp(root, app, d.path, d.global, opts)
+		a := s.readInstalledApp(root, app, d.path, d.global, opts, nil)
 		inst = &a
 		break
 	}
@@ -205,7 +205,7 @@ func (s *Scoop) findDeprecatedManifestPath(bucket, app string) (string, bool, er
 }
 
 func (s *Scoop) searchInfoManifest(res *InfoResult, app string) {
-	buckets, err := s.bucketNamesChecked()
+	buckets, err := s.BucketNamesChecked()
 	if err != nil {
 		res.ManifestStatus = "error"
 		res.ManifestError = err.Error()

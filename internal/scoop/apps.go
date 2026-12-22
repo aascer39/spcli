@@ -8,8 +8,11 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -49,12 +52,17 @@ type appDir struct {
 func (s *Scoop) ListApps() ([]InstalledApp, error) {
 	root := s.effectiveRoot()
 	cfg := readScoopConfigForRoot(root)
-	return s.listApps(root, cfg)
+	return s.listApps(root, cfg, newQueryCache())
 }
 
-func (s *Scoop) listApps(root string, cfg map[string]any) ([]InstalledApp, error) {
+func (s *Scoop) listApps(root string, cfg map[string]any, cache *queryCache) ([]InstalledApp, error) {
 	opts := statusOptionsFromConfig(cfg)
-	var apps []InstalledApp
+	type appTask struct {
+		name    string
+		appsDir string
+		global  bool
+	}
+	var tasks []appTask
 	for _, d := range appDirs(root, cfg) {
 		entries, err := localReadDir(d.path)
 		if err != nil {
@@ -71,10 +79,113 @@ func (s *Scoop) listApps(root string, cfg map[string]any) ([]InstalledApp, error
 		}
 		slices.Sort(names)
 		for _, name := range names {
-			apps = append(apps, s.readInstalledApp(root, name, d.path, d.global, opts))
+			tasks = append(tasks, appTask{name: name, appsDir: d.path, global: d.global})
 		}
 	}
+	if len(tasks) == 0 {
+		return nil, nil
+	}
+	apps := make([]InstalledApp, len(tasks))
+	runParallel(len(tasks), func(i int) {
+		t := tasks[i]
+		apps[i] = s.readInstalledApp(root, t.name, t.appsDir, t.global, opts, cache)
+	})
 	return apps, nil
+}
+
+// runParallel runs fn for every index in [0,n) using a small worker pool.
+func runParallel(n int, fn func(int)) {
+	if n <= 1 {
+		for i := range n {
+			fn(i)
+		}
+		return
+	}
+	workers := min(n, runtime.NumCPU(), 8)
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= n {
+					return
+				}
+				fn(i)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// queryCache shares work within a single local query: bucket layouts, nested
+// manifest indexes, deprecated-file sets and dependency installation checks
+// are computed once instead of once per installed app. Each key registers its
+// entry under the mutex, but initialization runs outside the lock so a slow
+// directory never blocks work on other keys.
+type queryCache struct {
+	mu         sync.Mutex
+	deprecated map[string]cacheEntry[map[string]bool]
+	layouts    map[string]cacheEntry[bucketLayout]
+	trees      map[string]cacheEntry[manifestTreeIndex]
+	installed  map[string]cacheEntry[bool]
+}
+
+type cacheEntry[T any] func() (T, error)
+
+type bucketLayout struct {
+	dir          string
+	manifestsDir string
+	exists       bool
+}
+
+type manifestTreeIndex struct {
+	names map[string]string
+}
+
+func newQueryCache() *queryCache {
+	return &queryCache{
+		deprecated: map[string]cacheEntry[map[string]bool]{},
+		layouts:    map[string]cacheEntry[bucketLayout]{},
+		trees:      map[string]cacheEntry[manifestTreeIndex]{},
+		installed:  map[string]cacheEntry[bool]{},
+	}
+}
+
+// Hold the map lock only to register the initializer. sync.OnceValues
+// shares both the result and any error among callers for the same key.
+func cacheGetOrCompute[T any](mu *sync.Mutex, entries map[string]cacheEntry[T], key string, compute func() (T, error)) (T, error) {
+	mu.Lock()
+	load := entries[key]
+	if load == nil {
+		load = sync.OnceValues(compute)
+		entries[key] = load
+	}
+	mu.Unlock()
+	return load()
+}
+
+func (c *queryCache) layout(bucket string, compute func() (bucketLayout, error)) (bucketLayout, error) {
+	return cacheGetOrCompute(&c.mu, c.layouts, bucket, compute)
+}
+
+func (c *queryCache) tree(key string, compute func() (manifestTreeIndex, error)) (manifestTreeIndex, error) {
+	return cacheGetOrCompute(&c.mu, c.trees, key, compute)
+}
+
+func (c *queryCache) deprecatedHas(bucketDir, fileName string) bool {
+	key := foldKey(fileName)
+	set, _ := cacheGetOrCompute(&c.mu, c.deprecated, bucketDir, func() (map[string]bool, error) {
+		return buildDeprecatedSet(bucketDir), nil
+	})
+	return set[key]
+}
+
+func (c *queryCache) appInstalled(name string, compute func() bool) bool {
+	v, _ := cacheGetOrCompute(&c.mu, c.installed, name, func() (bool, error) {
+		return compute(), nil
+	})
+	return v
 }
 
 func appDirs(root string, cfg map[string]any) []appDir {
@@ -85,7 +196,7 @@ func appDirs(root string, cfg map[string]any) []appDir {
 	return dirs
 }
 
-func (s *Scoop) readInstalledApp(root, name, appsDir string, global bool, opts statusOptions) InstalledApp {
+func (s *Scoop) readInstalledApp(root, name, appsDir string, global bool, opts statusOptions, cache *queryCache) InstalledApp {
 	appDir := filepath.Join(appsDir, name)
 	currentDir := filepath.Join(appDir, "current")
 	_, curErr := localStat(currentDir)
@@ -118,7 +229,7 @@ func (s *Scoop) readInstalledApp(root, name, appsDir string, global bool, opts s
 			deprecatedBucket = "main"
 		}
 		if deprecatedBucket != "" {
-			app.Deprecated = hasDeprecatedManifest(s.BucketDir(deprecatedBucket), name)
+			app.Deprecated = hasDeprecatedManifestCached(s.BucketDir(deprecatedBucket), name, cache)
 		}
 	}
 	return app

@@ -15,9 +15,11 @@ type Runner struct {
 	Proxy   string
 	Verbose bool
 	Dir     string
-	Stdin   io.Reader
-	Stdout  io.Writer
-	Stderr  io.Writer
+	// Env holds extra environment overrides applied only to child processes.
+	Env    []string
+	Stdin  io.Reader
+	Stdout io.Writer
+	Stderr io.Writer
 }
 
 func New() *Runner {
@@ -31,7 +33,8 @@ func (r *Runner) env() []string {
 			env = append(env, k+"="+p)
 		}
 	}
-	return env
+	// os/exec uses the last entry for duplicate environment keys.
+	return append(env, r.Env...)
 }
 
 func (r *Runner) log(name string, args []string) {

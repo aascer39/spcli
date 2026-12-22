@@ -1,13 +1,19 @@
 package scoop
 
 import (
+	"bytes"
+	"compress/zlib"
+	"crypto/sha1"
+	"encoding/hex"
 	"errors"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -176,9 +182,12 @@ func TestListBucketsModernLegacyPlainAndCounts(t *testing.T) {
 
 	orig := bucketGit
 	t.Cleanup(func() { bucketGit = orig })
+	var callsMu sync.Mutex
 	var calls []string
 	bucketGit = func(s *Scoop, dir string, args ...string) (string, error) {
+		callsMu.Lock()
 		calls = append(calls, filepath.Base(dir)+" "+strings.Join(args, " "))
+		callsMu.Unlock()
 		switch args[0] {
 		case "config":
 			return "https://example.com/main.git", nil
@@ -305,5 +314,175 @@ func TestFriendlyPath(t *testing.T) {
 	other := filepath.Join(t.TempDir(), "other")
 	if got := friendlyPath(other); got != other {
 		t.Errorf("friendlyPath outside home = %q, want %q", got, other)
+	}
+}
+
+func TestParseGitOriginURL(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  string
+		want string
+		ok   bool
+	}{
+		{
+			name: "basic",
+			cfg:  "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = https://github.com/a/b.git\n",
+			want: "https://github.com/a/b.git",
+			ok:   true,
+		},
+		{
+			name: "quoted with comment and CRLF",
+			cfg:  "[remote \"origin\"]\r\n\turl = \"https://example.com/a#b\" ; trailing\r\n",
+			want: "https://example.com/a#b",
+			ok:   true,
+		},
+		{
+			name: "duplicate last wins",
+			cfg:  "[remote \"origin\"]\n\turl = https://old.example/a\n[remote \"origin\"]\n\turl = https://new.example/b\n",
+			want: "https://new.example/b",
+			ok:   true,
+		},
+		{
+			name: "unquoted hash is a comment",
+			cfg:  "[remote \"origin\"]\n\turl = https://example.com/a#frag\n",
+			want: "https://example.com/a",
+			ok:   true,
+		},
+		{
+			name: "other remote ignored",
+			cfg:  "[remote \"upstream\"]\n\turl = https://up.example/a\n",
+			ok:   false,
+		},
+		{
+			name: "empty url",
+			cfg:  "[remote \"origin\"]\n\turl =\n",
+			ok:   false,
+		},
+	}
+	for _, tc := range cases {
+		got, ok := parseGitOriginURL([]byte(tc.cfg))
+		if ok != tc.ok || got != tc.want {
+			t.Errorf("%s: parseGitOriginURL = %q, %v; want %q, %v", tc.name, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+func TestListBucketsReadsOriginConfigWithoutGitSubprocess(t *testing.T) {
+	isolateScoopEnv(t)
+	root := t.TempDir()
+	dir := filepath.Join(root, "buckets", "main")
+	writeFile(t, filepath.Join(dir, ".git", "config"),
+		"[core]\n\tbare = false\n[remote \"origin\"]\n\turl = https://example.com/main.git\n")
+	writeFile(t, filepath.Join(dir, "bucket", "a.json"), `{"version":"1"}`)
+
+	orig := bucketGit
+	t.Cleanup(func() { bucketGit = orig })
+	var calls []string
+	bucketGit = func(s *Scoop, dir string, args ...string) (string, error) {
+		calls = append(calls, strings.Join(args, " "))
+		if args[0] == "config" {
+			return "", errors.New("config should be read from .git/config")
+		}
+		return "2026-12-20T23:04:59+08:00", nil
+	}
+
+	infos, err := (&Scoop{Root: root}).ListBuckets()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(infos) != 1 || infos[0].Source != "https://example.com/main.git" || infos[0].SourceUnknown {
+		t.Fatalf("infos = %+v", infos)
+	}
+	if len(calls) != 1 || calls[0] != "log --format=%aI -n 1" {
+		t.Errorf("git calls = %v, want only git log", calls)
+	}
+}
+
+func writeLooseCommit(t *testing.T, gitDir, authorDate string) string {
+	t.Helper()
+	body := "tree 0123456789012345678901234567890123456789\n" +
+		"author Test <test@example.com> " + authorDate + "\n" +
+		"committer Test <test@example.com> " + authorDate + "\n\n" +
+		"commit message\n"
+	raw := append([]byte("commit "+strconv.Itoa(len(body))+"\x00"), []byte(body)...)
+	var buf bytes.Buffer
+	zw := zlib.NewWriter(&buf)
+	if _, err := zw.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha1.Sum(raw)
+	sha := hex.EncodeToString(sum[:])
+	p := filepath.Join(gitDir, "objects", sha[:2], sha[2:])
+	writeFile(t, p, buf.String())
+	return sha
+}
+
+func TestListBucketsReadsLooseCommitWithoutGitSubprocess(t *testing.T) {
+	isolateScoopEnv(t)
+	root := t.TempDir()
+	dir := filepath.Join(root, "buckets", "main")
+	gitDir := filepath.Join(dir, ".git")
+	writeFile(t, filepath.Join(gitDir, "config"),
+		"[core]\n[remote \"origin\"]\n\turl = https://example.com/main.git\n")
+	writeFile(t, filepath.Join(dir, "bucket", "a.json"), `{"version":"1"}`)
+	sha := writeLooseCommit(t, gitDir, "1797856098 +0800")
+	writeFile(t, filepath.Join(gitDir, "HEAD"), "ref: refs/heads/master\n")
+	writeFile(t, filepath.Join(gitDir, "refs", "heads", "master"), sha+"\n")
+
+	orig := bucketGit
+	t.Cleanup(func() { bucketGit = orig })
+	bucketGit = func(s *Scoop, dir string, args ...string) (string, error) {
+		t.Errorf("unexpected git subprocess: %v", args)
+		return "", errors.New("no subprocess expected")
+	}
+
+	infos, err := (&Scoop{Root: root}).ListBuckets()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(infos) != 1 {
+		t.Fatalf("infos = %+v", infos)
+	}
+	want := time.Unix(1797856098, 0)
+	if !infos[0].Updated.Equal(want) || infos[0].UpdatedUnknown {
+		t.Errorf("Updated = %v, want %v", infos[0].Updated, want)
+	}
+	if infos[0].Source != "https://example.com/main.git" {
+		t.Errorf("Source = %q", infos[0].Source)
+	}
+}
+
+func TestListBucketsFallsBackToGitForPackedHead(t *testing.T) {
+	isolateScoopEnv(t)
+	root := t.TempDir()
+	dir := filepath.Join(root, "buckets", "main")
+	gitDir := filepath.Join(dir, ".git")
+	writeFile(t, filepath.Join(gitDir, "config"),
+		"[remote \"origin\"]\n\turl = https://example.com/main.git\n")
+	writeFile(t, filepath.Join(dir, "bucket", "a.json"), `{"version":"1"}`)
+	writeFile(t, filepath.Join(gitDir, "HEAD"), "ref: refs/heads/master\n")
+	writeFile(t, filepath.Join(gitDir, "packed-refs"), "# pack-refs\n0123456789012345678901234567890123456789 refs/heads/master\n")
+
+	orig := bucketGit
+	t.Cleanup(func() { bucketGit = orig })
+	var calls []string
+	bucketGit = func(s *Scoop, dir string, args ...string) (string, error) {
+		calls = append(calls, strings.Join(args, " "))
+		return "2026-12-20T23:04:59+08:00", nil
+	}
+
+	infos, err := (&Scoop{Root: root}).ListBuckets()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 1 || calls[0] != "log --format=%aI -n 1" {
+		t.Errorf("git calls = %v, want only git log fallback", calls)
+	}
+	want, _ := time.Parse(time.RFC3339, "2026-12-20T23:04:59+08:00")
+	if len(infos) != 1 || !infos[0].Updated.Equal(want) {
+		t.Errorf("infos = %+v", infos)
 	}
 }

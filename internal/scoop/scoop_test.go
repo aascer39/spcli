@@ -2,10 +2,12 @@ package scoop
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -210,5 +212,106 @@ func BenchmarkSearchNameMatch(b *testing.B) {
 		if len(results) != 1 {
 			b.Fatalf("results = %d, want 1", len(results))
 		}
+	}
+}
+
+func TestSearchDescriptionPrefilterHandlesEscapesAndCase(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "buckets", "main", "bucket")
+	writeFile(t, filepath.Join(dir, "escaped.json"), `{"version":"1.0","description":"say \"hello\" and \\ slash"}`)
+	writeFile(t, filepath.Join(dir, "upper.json"), `{"version":"1.0","description":"A MODERN SHELL"}`)
+	writeFile(t, filepath.Join(dir, "unicode.json"), `{"version":"1.0","description":"line\u0020break"}`)
+
+	s := &Scoop{Root: root}
+	for _, tc := range []struct {
+		query string
+		name  string
+	}{
+		{`"hello"`, "escaped"},
+		{`\ slash`, "escaped"},
+		{"modern shell", "upper"},
+		{"line break", "unicode"},
+	} {
+		results := s.Search(tc.query, "")
+		if len(results) != 1 || results[0].Name != tc.name {
+			t.Errorf("Search(%q) = %+v, want only %s", tc.query, results, tc.name)
+		}
+	}
+}
+
+func TestSearchDescriptionCaseAndOrder(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "buckets", "main", "bucket")
+	for i := range 60 {
+		writeManifest(t, filepath.Join(dir, fmt.Sprintf("item%02d.json", i)), "1", "Kernel 中文工具")
+	}
+	s := &Scoop{Root: root}
+	for _, kw := range []string{"kernel", "中文工具"} {
+		got := s.Search(kw, "")
+		if len(got) != 50 {
+			t.Fatalf("%q: got %d results", kw, len(got))
+		}
+		for i, m := range got {
+			if m.Name != fmt.Sprintf("item%02d", i) || m.Path != filepath.Join(dir, m.Name+".json") {
+				t.Fatalf("result %d: %+v", i, m)
+			}
+		}
+	}
+}
+
+func BenchmarkSearchDescription(b *testing.B) {
+	for _, tc := range []struct {
+		name, query, description string
+		want                     int
+	}{
+		{"Miss", "absent", "basic utility", 0},
+		{"Hit", "utility", "basic utility", 50},
+		{"Chinese", "中文", "中文工具", 50},
+		{"Escaped", "hello", "he\\u006clo", 50},
+		{"Backslashes", "absent", strings.Repeat("C:\\\\bin\\\\", 40), 0},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			root := b.TempDir()
+			dir := filepath.Join(root, "buckets", "main", "bucket")
+			for i := range 256 {
+				writeManifest(b, filepath.Join(dir, fmt.Sprintf("app%d.json", i)), "1", tc.description+strings.Repeat("x", 512))
+			}
+			s := &Scoop{Root: root}
+			b.ReportAllocs()
+			for b.Loop() {
+				if got := len(s.Search(tc.query, "")); got != tc.want {
+					b.Fatalf("got %d, want %d", got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func TestSearchStopsAfterFullDescriptionBatch(t *testing.T) {
+	root := t.TempDir()
+	for i := range 300 {
+		writeManifest(t, filepath.Join(root, "buckets", "main", "bucket", fmt.Sprintf("item%03d.json", i)), "1", "hit")
+	}
+	orig := localReadFile
+	t.Cleanup(func() { localReadFile = orig })
+	var reads atomic.Int64
+	localReadFile = func(p string) ([]byte, error) { reads.Add(1); return orig(p) }
+	got := (&Scoop{Root: root}).Search("hit", "main")
+	if len(got) != 50 || got[49].Name != "item049" || reads.Load() >= 300 {
+		t.Fatalf("got %d hits after reading %d files", len(got), reads.Load())
+	}
+}
+
+func TestListBucketsErrorOrder(t *testing.T) {
+	root := t.TempDir()
+	for _, n := range []string{"beta", "alpha"} {
+		writeManifest(t, filepath.Join(root, "buckets", n, "bucket", "a.json"), "1", "")
+	}
+	orig := localWalkDir
+	t.Cleanup(func() { localWalkDir = orig })
+	localWalkDir = func(dir string, fn fs.WalkDirFunc) error { return os.ErrPermission }
+	_, err := (&Scoop{Root: root}).ListBuckets()
+	if err == nil || !strings.Contains(err.Error(), "alpha") {
+		t.Fatalf("first error %v", err)
 	}
 }

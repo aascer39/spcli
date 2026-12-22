@@ -1,7 +1,9 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -21,6 +23,10 @@ var statusGit = func(dir string, args ...string) (string, error) {
 	return st.runner.RunDir(dir, "git", args...)
 }
 
+// statusStat is a seam for status tests that need to simulate missing or
+// unreadable repository directories without changing real permissions.
+var statusStat = os.Stat
+
 var statusRetryDelay = 200 * time.Millisecond
 
 func newStatusCmd() *cobra.Command {
@@ -32,9 +38,10 @@ func newStatusCmd() *cobra.Command {
 		Annotations: map[string]string{"localQuery": "true"},
 		Long: `查看可更新的软件。
 
-默认并行对 Scoop 自身与所有本地 bucket 执行 git fetch，检查远程更新；
-本地已安装软件的状态直接在 Go 中读取 apps 目录、安装元数据与清单计算，
-不再启动 PowerShell（scoop status --local 约需 1.4 秒，现在约几十毫秒）。
+默认并行检查 Scoop 和 Git bucket。确认过期且所有检查成功时，自动执行一次
+scoop update，再用最新清单列出可更新的软件。不会自动升级已安装的软件。
+普通目录 bucket 只读取本地清单。无需更新时，Go 直接计算状态，不启动 Scoop。
+--json 默认也执行 git fetch，只报告过期标志，不自动更新。
 
 使用 --local 跳过 Git 远程检查，但仍按安装元数据读取本地/远程清单。
 使用 --offline 跳过 Git 与远程/UNC 清单，相关软件标记为 unknown。
@@ -68,6 +75,19 @@ func newStatusCmd() *cobra.Command {
 					remoteChecked = true
 					scoopOutdated, bucketOutdated, remoteErrors = checkRemoteUpdates()
 					remoteErr = strings.Join(remoteErrors, "\n")
+				}
+			}
+
+			updated := false
+			if !st.jsonOut && remoteChecked && len(remoteErrors) == 0 && (scoopOutdated || bucketOutdated) {
+				fmt.Println("检测到 Scoop / bucket 有更新，自动执行 scoop update...")
+				updater := *st.runner
+				updater.Env = []string{"SCOOP=" + st.sc.Root}
+				if err := updater.Stream("scoop", "update"); err != nil {
+					fmt.Fprintf(os.Stderr, "%s 自动 scoop update 失败：%v\n", ui.Yellow(st.color, "WARN"), err)
+				} else {
+					updated = true
+					scoopOutdated, bucketOutdated = false, false
 				}
 			}
 
@@ -131,7 +151,7 @@ func newStatusCmd() *cobra.Command {
 			}
 
 			if remoteChecked {
-				printRemoteUpdateSummary(scoopOutdated, bucketOutdated, len(remoteErrors) > 0)
+				printRemoteUpdateSummary(scoopOutdated, bucketOutdated, len(remoteErrors) > 0, updated)
 				for _, msg := range remoteErrors {
 					fmt.Fprintf(os.Stderr, "%s %s\n", ui.Yellow(st.color, "WARN"), msg)
 				}
@@ -224,6 +244,9 @@ const (
 	branchDetachedCategory        = "当前处于 detached HEAD，无法确定跟踪分支，请切换到分支后重试"
 	branchFailedCategory          = "无法读取当前分支，请检查本地仓库状态"
 	compareFailedCategory         = "无法比较远程分支，请检查远程分支是否存在或运行 scoop update"
+	repoMissingCategory           = "目录不存在，请检查 Scoop 安装路径"
+	repoAccessCategory            = "无法访问目录，请检查路径与权限"
+	repoNotDirCategory            = "路径不是目录，请检查 Scoop 安装路径"
 )
 
 // http5xxPattern matches explicit HTTP 5xx git/curl error phrases with word
@@ -352,7 +375,11 @@ func formatRepoError(repo, operation, category string) string {
 func checkRemoteUpdates() (scoopOutdated, bucketOutdated bool, errs []string) {
 	names := []string{"Scoop"}
 	dirs := []string{filepath.Join(st.sc.AppsDir(), "scoop", "current")}
-	for _, b := range st.sc.Buckets() {
+	buckets, err := st.sc.BucketNamesChecked()
+	if err != nil {
+		errs = append(errs, formatRepoError("buckets", "check", repoAccessCategory))
+	}
+	for _, b := range buckets {
 		names = append(names, "bucket "+b)
 		dirs = append(dirs, st.sc.BucketDir(b))
 	}
@@ -380,12 +407,33 @@ func checkRemoteUpdates() (scoopOutdated, bucketOutdated bool, errs []string) {
 }
 
 // inspectRepo mirrors Scoop's Test-UpdateStatus: fetch origin, then compare
-// HEAD with origin/<current-branch>. Repos without .git are treated as
-// outdated, matching Scoop's behavior.
+// HEAD with origin/<current-branch>. An existing ordinary directory without
+// .git (for example a plain non-Git bucket) is skipped without reporting an
+// update, while a missing directory or an unreadable one is diagnosed.
 func inspectRepo(repo, dir string) repoCheck {
 	var res repoCheck
-	if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
-		res.needsUpdate = true
+	if _, gitErr := statusStat(filepath.Join(dir, ".git")); gitErr != nil {
+		st, dirErr := statusStat(dir)
+		if dirErr != nil {
+			if errors.Is(dirErr, fs.ErrNotExist) {
+				res.errMsg = formatRepoError(repo, "check", repoMissingCategory)
+			} else {
+				res.errMsg = formatRepoError(repo, "check", repoAccessCategory)
+			}
+			return res
+		}
+		if !st.IsDir() {
+			res.errMsg = formatRepoError(repo, "check", repoNotDirCategory)
+			return res
+		}
+		if errors.Is(gitErr, fs.ErrNotExist) {
+			// Only ordinary buckets are allowed to be non-Git.
+			if repo == "Scoop" {
+				res.errMsg = formatRepoError(repo, "check", "缺少 Git 仓库信息，无法确认 Scoop 版本")
+			}
+			return res
+		}
+		res.errMsg = formatRepoError(repo, "check", repoAccessCategory)
 		return res
 	}
 	out, err := statusGit(dir, "fetch", "-q", "origin")
@@ -418,51 +466,28 @@ func inspectRepo(repo, dir string) repoCheck {
 	}
 	// Fast path: when HEAD and origin/<branch> point at the same commit there
 	// is nothing to compare, so skip spawning `git log`.
-	if headRef, ok := headRefFromHEAD(dir); ok {
-		gitDir := filepath.Join(dir, ".git")
-		if headSHA := gitRefSHA(gitDir, headRef); headSHA != "" &&
-			gitRefSHA(gitDir, "refs/remotes/origin/"+branch) == headSHA {
-			return res
-		}
+	gitDir := filepath.Join(dir, ".git")
+	if headSHA := scoop.GitRefSHA(gitDir, "refs/heads/"+branch); headSHA != "" && scoop.GitRefSHA(gitDir, "refs/remotes/origin/"+branch) == headSHA {
+		return res
 	}
-	commits, err := statusGit(dir, "log", "HEAD..origin/"+branch, "--oneline")
+	commits, err := statusGit(dir, "log", "-1", "--format=%H", "HEAD..origin/"+branch)
 	if err != nil {
 		res.errMsg = formatRepoError(repo, "compare", compareFailedCategory)
 		return res
 	}
-	res.needsUpdate = strings.TrimSpace(commits) != ""
+	// RunDir combines stdout and stderr, so warnings may be present. Only a
+	// valid full commit hash means origin has a commit that HEAD lacks.
+	res.needsUpdate = firstCommitHash(commits) != ""
 	return res
 }
 
-func headRefFromHEAD(dir string) (string, bool) {
-	data, err := os.ReadFile(filepath.Join(dir, ".git", "HEAD"))
-	if err != nil {
-		return "", false
-	}
-	line := strings.TrimSpace(string(data))
-	ref, ok := strings.CutPrefix(line, "ref: ")
-	return ref, ok && ref != ""
-}
+var commitHashPattern = regexp.MustCompile(`^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$`)
 
-// gitRefSHA resolves a ref by reading loose ref files and packed-refs
-// directly, avoiding a git subprocess.
-func gitRefSHA(gitDir, ref string) string {
-	if data, err := os.ReadFile(filepath.Join(gitDir, filepath.FromSlash(ref))); err == nil {
-		if sha := strings.TrimSpace(string(data)); len(sha) == 40 {
-			return sha
-		}
-	}
-	data, err := os.ReadFile(filepath.Join(gitDir, "packed-refs"))
-	if err != nil {
-		return ""
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		if line == "" || line[0] == '#' || line[0] == '^' {
-			continue
-		}
-		sha, name, ok := strings.Cut(line, " ")
-		if ok && name == ref {
-			return sha
+func firstCommitHash(out string) string {
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if commitHashPattern.MatchString(line) {
+			return line
 		}
 	}
 	return ""
@@ -488,9 +513,11 @@ func currentBranch(dir string) (string, error) {
 	return strings.TrimSpace(out), nil
 }
 
-func printRemoteUpdateSummary(scoopOutdated, bucketOutdated, networkFailure bool) {
+func printRemoteUpdateSummary(scoopOutdated, bucketOutdated, networkFailure, updated bool) {
 	c := st.color
 	switch {
+	case updated:
+		fmt.Printf("%s Scoop 与 bucket 已更新。\n", ui.Green(c, "✓"))
 	case scoopOutdated:
 		fmt.Printf("%s Scoop out of date. Run 'scoop update' to get the latest changes.\n", ui.Yellow(c, "WARN"))
 	case bucketOutdated:

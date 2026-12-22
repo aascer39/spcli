@@ -41,6 +41,20 @@ func runFakeTool() {
 			_ = f.Close()
 		}
 	}
+	if base == "scoop" && len(os.Args) == 2 && os.Args[1] == "update" {
+		if root := os.Getenv("SPCLI_FAKE_EXPECT_ROOT"); root != "" && root != os.Getenv("SCOOP") {
+			os.Exit(4)
+		}
+		if root := os.Getenv("SPCLI_FAKE_UPDATE_ROOT"); root != "" {
+			if root != os.Getenv("SCOOP") {
+				os.Exit(4)
+			}
+			path := filepath.Join(root, "buckets", "main", "bucket", "app.json")
+			if err := os.WriteFile(path, []byte(`{"version":"3.0"}`), 0600); err != nil {
+				os.Exit(5)
+			}
+		}
+	}
 	code := 0
 	for _, key := range []string{"SPCLI_FAKE_EXIT_" + strings.ToUpper(base), "SPCLI_FAKE_EXIT"} {
 		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
@@ -84,6 +98,8 @@ func installFakeTools(t *testing.T) string {
 	}
 	logPath := filepath.Join(t.TempDir(), "fake-calls.log")
 	t.Setenv("PATH", binDir)
+	t.Setenv("SPCLI_FAKE_UPDATE_ROOT", "")
+	t.Setenv("SPCLI_FAKE_EXPECT_ROOT", "")
 	t.Setenv("SPCLI_FAKE_ENABLE", "1")
 	t.Setenv("SPCLI_FAKE_LOG", logPath)
 	t.Setenv("SPCLI_FAKE_ARGV_LOG", logPath+".argv")

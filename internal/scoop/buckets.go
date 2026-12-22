@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -38,25 +39,27 @@ var bucketGit = func(s *Scoop, dir string, args ...string) (string, error) {
 // ListBuckets lists local buckets in stable name order, reporting their
 // source, update time and active manifest count. It never fetches or pulls.
 func (s *Scoop) ListBuckets() ([]BucketInfo, error) {
-	names, err := s.bucketNamesChecked()
+	names, err := s.BucketNamesChecked()
 	if err != nil {
 		return nil, err
 	}
-	out := make([]BucketInfo, 0, len(names))
-	for _, name := range names {
-		info, err := s.bucketInfo(name)
+	out := make([]BucketInfo, len(names))
+	errs := make([]error, len(names))
+	runParallel(len(names), func(i int) {
+		out[i], errs[i] = s.bucketInfo(names[i])
+	})
+	for _, err := range errs {
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, info)
 	}
 	return out, nil
 }
 
-// bucketNamesChecked enumerates registered bucket directories, following
+// BucketNamesChecked enumerates registered bucket directories, following
 // links only to determine whether the entry is a directory. It is shared by
-// bucket list and info so both report the same set of buckets and errors.
-func (s *Scoop) bucketNamesChecked() ([]string, error) {
+// bucket list, status and info so both report the same set of buckets and errors.
+func (s *Scoop) BucketNamesChecked() ([]string, error) {
 	dir := s.BucketsDir()
 	st, err := localStat(dir)
 	if err != nil {
@@ -114,14 +117,19 @@ func (s *Scoop) bucketInfo(name string) (BucketInfo, error) {
 	switch {
 	case gitErr == nil:
 		info.Git = true
-		out, err := bucketGit(s, dir, "config", "remote.origin.url")
-		if err == nil && strings.TrimSpace(out) != "" {
+		// Read remote.origin.url straight from .git/config. Most buckets have a
+		// plain config file, so this avoids a git subprocess per bucket; unusual
+		// layouts (gitfile/worktree, includes) still fall back to git.
+		if url, ok := readGitOriginURL(dir); ok {
+			info.Source = url
+		} else if out, err := bucketGit(s, dir, "config", "remote.origin.url"); err == nil && strings.TrimSpace(out) != "" {
 			info.Source = strings.TrimSpace(out)
 		} else {
 			info.SourceUnknown = true
 		}
-		out, err = bucketGit(s, dir, "log", "--format=%aI", "-n", "1")
-		if err == nil && strings.TrimSpace(out) != "" {
+		if t, ok := readGitCommitAuthorTime(dir); ok {
+			info.Updated = t
+		} else if out, err := bucketGit(s, dir, "log", "--format=%aI", "-n", "1"); err == nil && strings.TrimSpace(out) != "" {
 			if t, parseErr := time.Parse(time.RFC3339, strings.TrimSpace(out)); parseErr == nil {
 				info.Updated = t
 			} else {
@@ -248,6 +256,79 @@ func countBucketManifests(dir string) (int, error) {
 		return 0, fmt.Errorf("统计 bucket 清单 %s 失败: %w", dir, err)
 	}
 	return count, nil
+}
+
+var gitConfigSectionRe = regexp.MustCompile(`^\[\s*([A-Za-z0-9-]+)(?:\s+"([^"\\]*)")?\s*\]\s*(?:[#;].*)?$`)
+
+// readGitOriginURL reads remote.origin.url from a repository's config without
+// spawning git. It returns false when the config cannot be read or has no
+// non-empty origin url so callers can fall back to `git config`.
+func readGitOriginURL(repoDir string) (string, bool) {
+	gitDir, ok := resolveGitDir(repoDir)
+	if !ok {
+		return "", false
+	}
+	data, err := localReadFile(filepath.Join(gitDir, "config"))
+	if err != nil {
+		return "", false
+	}
+	return parseGitOriginURL(data)
+}
+
+// Only handle simple, self-contained configs. A later include or a
+// worktree override can change the effective URL even after we found it.
+func parseGitOriginURL(data []byte) (string, bool) {
+	var url string
+	var origin bool
+	for raw := range strings.Lines(string(stripBOM(data))) {
+		line := strings.TrimSpace(raw)
+		if line == "" || line[0] == '#' || line[0] == ';' {
+			continue
+		}
+		if strings.ContainsRune(line, '\\') {
+			return "", false
+		}
+		if line[0] == '[' {
+			m := gitConfigSectionRe.FindStringSubmatch(line)
+			if m == nil {
+				return "", false
+			}
+			switch strings.ToLower(m[1]) {
+			case "include", "includeif", "extensions":
+				return "", false
+			}
+			origin = strings.EqualFold(m[1], "remote") && m[2] == "origin"
+			continue
+		}
+		if !origin {
+			continue
+		}
+		key, value, ok := strings.Cut(line, "=")
+		if !strings.EqualFold(strings.TrimSpace(key), "url") {
+			continue
+		}
+		if !ok {
+			return "", false
+		}
+		value = strings.TrimSpace(value)
+		if strings.HasPrefix(value, "\"") {
+			v, tail, closed := strings.Cut(value[1:], "\"")
+			tail = strings.TrimSpace(tail)
+			if !closed || (tail != "" && tail[0] != '#' && tail[0] != ';') {
+				return "", false
+			}
+			value = v
+		} else {
+			if i := strings.IndexAny(value, "#;"); i >= 0 {
+				value = value[:i]
+			}
+			if strings.ContainsRune(value, '"') {
+				return "", false
+			}
+		}
+		url = strings.TrimSpace(value)
+	}
+	return url, url != ""
 }
 
 func friendlyPath(path string) string {

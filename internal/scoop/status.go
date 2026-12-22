@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // AppStatus is the local status of one installed app, mirroring the fields
@@ -56,6 +57,7 @@ type statusContext struct {
 	offline  bool
 	appsDirs []string
 	proxy    string
+	cache    *queryCache
 }
 
 func statusOptionsFromConfig(cfg map[string]any) statusOptions {
@@ -71,7 +73,8 @@ func statusOptionsFromConfig(cfg map[string]any) statusOptions {
 func (s *Scoop) ListStatuses(opts StatusOptions) ([]AppStatus, error) {
 	root := s.effectiveRoot()
 	cfg := readScoopConfigForRoot(root)
-	apps, err := s.listApps(root, cfg)
+	cache := newQueryCache()
+	apps, err := s.listApps(root, cfg, cache)
 	if err != nil {
 		return nil, err
 	}
@@ -80,14 +83,15 @@ func (s *Scoop) ListStatuses(opts StatusOptions) ([]AppStatus, error) {
 		opts:    statusOptionsFromConfig(cfg),
 		offline: opts.Offline,
 		proxy:   proxyFromConfig(cfg, s.Runner),
+		cache:   cache,
 	}
 	for _, d := range dirs {
 		ctx.appsDirs = append(ctx.appsDirs, d.path)
 	}
-	out := make([]AppStatus, 0, len(apps))
-	for _, app := range apps {
-		out = append(out, s.appStatus(app, ctx))
-	}
+	out := make([]AppStatus, len(apps))
+	runParallel(len(apps), func(i int) {
+		out[i] = s.appStatus(apps[i], ctx)
+	})
 	return out, nil
 }
 
@@ -235,7 +239,7 @@ var statusReadFile = os.ReadFile
 
 func (s *Scoop) loadStatusManifest(app InstalledApp, ctx statusContext) ([]byte, manifestState, error) {
 	if app.Bucket != "" {
-		return s.loadBucketManifest(app.Bucket, app.Name)
+		return s.loadBucketManifest(app.Bucket, app.Name, ctx.cache)
 	}
 	if app.URL != "" {
 		if isUNCManifestPath(app.URL) {
@@ -270,8 +274,8 @@ func (s *Scoop) loadStatusManifest(app InstalledApp, ctx statusContext) ([]byte,
 	return nil, manifestUnknown, fmt.Errorf("安装元数据缺少 bucket 或 url")
 }
 
-func (s *Scoop) loadBucketManifest(bucket, app string) ([]byte, manifestState, error) {
-	p, found, err := s.findManifestFileChecked(bucket, app)
+func (s *Scoop) loadBucketManifest(bucket, app string, cache *queryCache) ([]byte, manifestState, error) {
+	p, found, err := s.findManifestFileCheckedCached(bucket, app, cache)
 	if err != nil {
 		return nil, manifestError, err
 	}
@@ -337,12 +341,18 @@ func (s *Scoop) appInstalled(dep string, ctx statusContext) bool {
 	if name == "" {
 		return true
 	}
-	for _, dir := range ctx.appsDirs {
-		if detectInstalledVersion(filepath.Join(dir, name), ctx.opts.noJunction) != "" {
-			return true
+	check := func() bool {
+		for _, dir := range ctx.appsDirs {
+			if detectInstalledVersion(filepath.Join(dir, name), ctx.opts.noJunction) != "" {
+				return true
+			}
 		}
+		return false
 	}
-	return false
+	if ctx.cache == nil {
+		return check()
+	}
+	return ctx.cache.appInstalled(name, check)
 }
 
 func depAppName(dep string) string {
@@ -380,12 +390,15 @@ func parseDepends(raw json.RawMessage) []string {
 	return nil
 }
 
-func hasDeprecatedManifest(bucketDir, app string) bool {
+func hasDeprecatedManifestCached(bucketDir, app string, cache *queryCache) bool {
+	name := sanitaryPath(app) + ".json"
+	if cache != nil {
+		return cache.deprecatedHas(bucketDir, name)
+	}
 	depDir := filepath.Join(bucketDir, "deprecated")
 	if st, err := localStat(depDir); err != nil || !st.IsDir() {
 		return false
 	}
-	name := sanitaryPath(app) + ".json"
 	found := false
 	_ = localWalkDir(depDir, func(_ string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -400,45 +413,142 @@ func hasDeprecatedManifest(bucketDir, app string) bool {
 	return found
 }
 
+func buildDeprecatedSet(bucketDir string) map[string]bool {
+	set := map[string]bool{}
+	depDir := filepath.Join(bucketDir, "deprecated")
+	if st, err := localStat(depDir); err != nil || !st.IsDir() {
+		return set
+	}
+	_ = localWalkDir(depDir, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if !d.IsDir() {
+			set[foldKey(d.Name())] = true
+		}
+		return nil
+	})
+	return set
+}
+
+// foldKey maps a string to a canonical key for strings.EqualFold matching:
+// every rune is replaced by the smallest rune in its unicode.SimpleFold cycle.
+// U+017F (long s) must match ASCII s even though it lowercases to itself.
+func foldKey(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		minRune := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			if f < minRune {
+				minRune = f
+			}
+		}
+		b.WriteRune(minRune)
+	}
+	return b.String()
+}
+
 func (s *Scoop) findManifestFileChecked(bucket, app string) (string, bool, error) {
+	return s.findManifestFileCheckedCached(bucket, app, nil)
+}
+
+func (s *Scoop) findManifestFileCheckedCached(bucket, app string, cache *queryCache) (string, bool, error) {
 	if isUNCPath(bucket) {
 		return "", false, fmt.Errorf("UNC 清单路径默认不访问: %s", bucket)
 	}
-	dir := s.BucketDir(bucket)
-	st, err := localStat(dir)
+	layout, err := s.bucketLayout(bucket, cache)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return "", false, nil
-		}
 		return "", false, err
 	}
-	if !st.IsDir() {
+	if !layout.exists {
 		return "", false, nil
 	}
-	manifestsDir, err := s.manifestsDirChecked(bucket)
-	if err != nil {
-		return "", false, err
-	}
 	name := sanitaryPath(app) + ".json"
-	if samePath(manifestsDir, filepath.Join(dir, "bucket")) {
-		if cand := filepath.Join(manifestsDir, name); fileExists(cand) {
+	if samePath(layout.manifestsDir, filepath.Join(layout.dir, "bucket")) {
+		if cand := filepath.Join(layout.manifestsDir, name); fileExists(cand) {
 			return cand, true, nil
 		}
-		p, err := findManifestInTree(manifestsDir, name, map[string]bool{".git": true})
+		p, err := findManifestInTreeCached(cache, layout.manifestsDir, "modern", name, map[string]bool{".git": true})
 		return p, p != "", err
 	}
 	// Legacy layout: manifests live in the bucket root. Prefer the direct file
 	// and avoid treating deprecated/ manifests as active.
-	if cand := filepath.Join(dir, name); fileExists(cand) {
+	if cand := filepath.Join(layout.dir, name); fileExists(cand) {
 		return cand, true, nil
 	}
-	p, err := findManifestInTree(dir, name, map[string]bool{".git": true, "deprecated": true})
+	p, err := findManifestInTreeCached(cache, layout.dir, "legacy", name, map[string]bool{".git": true, "deprecated": true})
 	return p, p != "", err
+}
+
+func (s *Scoop) bucketLayout(bucket string, cache *queryCache) (bucketLayout, error) {
+	compute := func() (bucketLayout, error) {
+		dir := s.BucketDir(bucket)
+		st, err := localStat(dir)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return bucketLayout{dir: dir}, nil
+			}
+			return bucketLayout{dir: dir}, err
+		}
+		if !st.IsDir() {
+			return bucketLayout{dir: dir}, nil
+		}
+		manifestsDir, err := s.manifestsDirChecked(bucket)
+		if err != nil {
+			return bucketLayout{dir: dir}, err
+		}
+		return bucketLayout{dir: dir, manifestsDir: manifestsDir, exists: true}, nil
+	}
+	if cache == nil {
+		return compute()
+	}
+	return cache.layout(bucket, compute)
 }
 
 func fileExists(path string) bool {
 	st, err := localStat(path)
 	return err == nil && !st.IsDir()
+}
+
+func findManifestInTreeCached(cache *queryCache, root, mode, name string, skip map[string]bool) (string, error) {
+	if cache == nil {
+		return findManifestInTree(root, name, skip)
+	}
+	idx, buildErr := cache.tree(root+"\x00"+mode, func() (manifestTreeIndex, error) {
+		names, err := buildManifestTree(root, skip)
+		return manifestTreeIndex{names: names}, err
+	})
+	// A match found before the first walk error wins, matching the abort-on-
+	// match and abort-on-error order of findManifestInTree.
+	if p, ok := idx.names[foldKey(name)]; ok {
+		return p, nil
+	}
+	if buildErr != nil {
+		return "", buildErr
+	}
+	return "", nil
+}
+
+func buildManifestTree(root string, skip map[string]bool) (map[string]string, error) {
+	names := map[string]string{}
+	err := walkRootNoFollowLinks(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if p != root && skip[strings.ToLower(d.Name())] {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		key := foldKey(d.Name())
+		if _, ok := names[key]; !ok {
+			names[key] = p
+		}
+		return nil
+	})
+	return names, err
 }
 
 func findManifestInTree(root, name string, skip map[string]bool) (string, error) {

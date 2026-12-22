@@ -37,6 +37,16 @@ func ReadMeta(path string) (Meta, error) {
 	if err != nil {
 		return Meta{}, err
 	}
+	meta, err := ParseMeta(data)
+	if err != nil {
+		return Meta{}, fmt.Errorf("解析 %s 失败: %w", path, err)
+	}
+	meta.Path = path
+	return meta, nil
+}
+
+// ParseMeta parses display metadata from manifest bytes.
+func ParseMeta(data []byte) (Meta, error) {
 	data = stripBOM(data)
 	var raw struct {
 		Version     string          `json:"version"`
@@ -46,10 +56,9 @@ func ReadMeta(path string) (Meta, error) {
 		Autoupdate  json.RawMessage `json:"autoupdate"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
-		return Meta{}, fmt.Errorf("解析 %s 失败: %w", path, err)
+		return Meta{}, err
 	}
 	return Meta{
-		Path:          path,
 		Version:       raw.Version,
 		Description:   raw.Description,
 		Homepage:      raw.Homepage,

@@ -7,12 +7,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
-	"sync/atomic"
 
 	"github.com/aascer39/spcli/internal/execx"
 	"github.com/aascer39/spcli/internal/manifest"
@@ -423,52 +420,37 @@ func (s *Scoop) Search(keyword, bucket string) []manifest.Meta {
 			nameIdx = append(nameIdx, i)
 		}
 	}
-	parsed := parseSearchTasks(tasks, nameIdx)
-	nameMatches := make([]searchHit, 0, len(parsed))
-	for _, p := range parsed {
-		if p.ok {
-			nameMatches = append(nameMatches, searchHit{meta: p.meta, kind: kindName, seq: p.seq})
-		}
-	}
+	nameMatches := parseSearchTasks(tasks, nameIdx, "")
 	if len(nameMatches) > 0 {
-		slices.SortStableFunc(nameMatches, func(a, b searchHit) int {
-			if c := cmp.Compare(matchRank(a.meta.Name, kw), matchRank(b.meta.Name, kw)); c != 0 {
-				return c
-			}
-			return cmp.Compare(a.seq, b.seq)
+		slices.SortStableFunc(nameMatches, func(a, b manifest.Meta) int {
+			return cmp.Compare(matchRank(a.Name, kw), matchRank(b.Name, kw))
 		})
-		return extractMetas(nameMatches)
+		return nameMatches
 	}
 	if kw == "" {
 		return nil
 	}
 
-	// No valid name match (or all name candidates were corrupt): scan the
-	// descriptions of the remaining manifests.
-	var descIdx []int
-	for i, t := range tasks {
-		if !strings.Contains(strings.ToLower(t.name), kw) {
-			descIdx = append(descIdx, i)
+	// Skip corrupt name candidates already attempted above. Read bounded
+	// batches in directory order so the limit is deterministic across workers.
+	descIdx := make([]int, 0, len(tasks)-len(nameIdx))
+	for i := range tasks {
+		if len(nameIdx) > 0 && nameIdx[0] == i {
+			nameIdx = nameIdx[1:]
+			continue
+		}
+		descIdx = append(descIdx, i)
+	}
+	const limit = 50
+	var hits []manifest.Meta
+	for batch := range slices.Chunk(descIdx, 128) {
+		hits = append(hits, parseSearchTasks(tasks, batch, kw)...)
+		if len(hits) >= limit {
+			return hits[:limit]
 		}
 	}
-	parsed = parseSearchTasks(tasks, descIdx)
-	var descMatches []searchHit
-	for _, p := range parsed {
-		if p.ok && strings.Contains(strings.ToLower(p.meta.Description), kw) {
-			descMatches = append(descMatches, searchHit{meta: p.meta, kind: kindDesc, seq: p.seq})
-		}
-	}
-	if len(descMatches) > 50 {
-		descMatches = descMatches[:50]
-	}
-	return extractMetas(descMatches)
+	return hits
 }
-
-const (
-	kindNone = iota
-	kindName
-	kindDesc
-)
 
 type searchTask struct {
 	bucket string
@@ -476,55 +458,42 @@ type searchTask struct {
 	path   string
 }
 
-type parsedSearchTask struct {
-	meta manifest.Meta
-	seq  int
-	ok   bool
+func parseSearchTasks(tasks []searchTask, idxs []int, needle string) []manifest.Meta {
+	out := make([]manifest.Meta, len(idxs))
+	runParallel(len(idxs), func(j int) {
+		t := tasks[idxs[j]]
+		data, err := localReadFile(t.path)
+		if err != nil || (needle != "" && !mayContainDescription(data, needle)) {
+			return
+		}
+		meta, err := manifest.ParseMeta(data)
+		if err != nil || (needle != "" && !strings.Contains(strings.ToLower(meta.Description), needle)) {
+			return
+		}
+		meta.Name, meta.Bucket, meta.Path = t.name, t.bucket, t.path
+		out[j] = meta
+	})
+	return slices.DeleteFunc(out, func(m manifest.Meta) bool { return m.Path == "" })
 }
 
-func parseSearchTasks(tasks []searchTask, idxs []int) []parsedSearchTask {
-	if len(idxs) == 0 {
-		return nil
+// Reject only clear ASCII misses. Escapes and Unicode can change the
+// length or spelling of a match, so defer those files to the JSON decoder.
+func mayContainDescription(data []byte, needle string) bool {
+	if bytes.IndexByte(data, '\\') >= 0 {
+		return true
 	}
-	out := make([]parsedSearchTask, len(idxs))
-	workers := min(runtime.NumCPU(), 8)
-	var next atomic.Int64
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Go(func() {
-			for {
-				j := int(next.Add(1) - 1)
-				if j >= len(idxs) {
-					return
-				}
-				i := idxs[j]
-				t := tasks[i]
-				meta, err := manifest.ReadMeta(t.path)
-				if err != nil {
-					out[j] = parsedSearchTask{seq: i}
-					continue
-				}
-				meta.Name, meta.Bucket = t.name, t.bucket
-				out[j] = parsedSearchTask{meta: meta, seq: i, ok: true}
-			}
-		})
+	for i, c := range data {
+		if c >= 128 {
+			return true
+		}
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c == needle[0] && len(data)-i >= len(needle) && bytes.EqualFold(data[i:i+len(needle)], []byte(needle)) {
+			return true
+		}
 	}
-	wg.Wait()
-	return out
-}
-
-type searchHit struct {
-	meta manifest.Meta
-	kind int
-	seq  int
-}
-
-func extractMetas(hits []searchHit) []manifest.Meta {
-	out := make([]manifest.Meta, len(hits))
-	for i, h := range hits {
-		out[i] = h.meta
-	}
-	return out
+	return false
 }
 
 func matchRank(name, kw string) int {

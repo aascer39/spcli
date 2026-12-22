@@ -1,0 +1,201 @@
+package cli
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"github.com/aascer39/spcli/internal/github"
+	"github.com/aascer39/spcli/internal/selfupdate"
+	"github.com/aascer39/spcli/internal/ui"
+)
+
+// Test seams for self-update; production values use the real platform and
+// GitHub endpoint.
+var (
+	selfUpdateRepo       = github.RepoRef{Owner: "aascer39", Repo: "spcli"}
+	selfUpdateAPIBase    = ""
+	selfUpdateGOOS       = runtime.GOOS
+	selfUpdateGOARCH     = runtime.GOARCH
+	selfUpdateExecutable = os.Executable
+	selfUpdateIsTerminal = func() bool { return ui.IsTerminal(os.Stdin) }
+)
+
+type selfUpdateResult struct {
+	Current   string `json:"current"`
+	Latest    string `json:"latest"`
+	Available bool   `json:"available"`
+	Updated   bool   `json:"updated"`
+	Asset     string `json:"asset,omitempty"`
+	Path      string `json:"path"`
+	Note      string `json:"note,omitempty"`
+}
+
+func newSelfUpdateCmd() *cobra.Command {
+	var check, yes bool
+	cmd := &cobra.Command{
+		Use:   "self-update",
+		Short: "更新 scoop-sp 自身到最新版本",
+		Long: `从 GitHub Releases 检查并安装 scoop-sp 的最新版本。
+
+  scoop-sp self-update --check   只检查是否有新版本
+  scoop-sp self-update           确认后下载并替换当前可执行文件
+  scoop-sp self-update --yes     跳过确认直接更新
+
+更新包按当前架构选择 scoop-sp_<version>_windows_<arch>.zip，并用同版本的
+checksums 文件校验 SHA256 后替换当前 exe。仅支持 Windows。`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runSelfUpdate(check, yes)
+		},
+	}
+	cmd.Flags().BoolVar(&check, "check", false, "只检查是否有新版本，不下载或替换")
+	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "跳过确认，直接更新")
+	return cmd
+}
+
+func runSelfUpdate(check, yes bool) error {
+	if selfUpdateGOOS != "windows" {
+		return fail(1, fmt.Errorf("self-update 仅支持 Windows（当前系统: %s）", selfUpdateGOOS))
+	}
+	switch selfUpdateGOARCH {
+	case "amd64", "arm64", "386":
+	default:
+		return fail(1, fmt.Errorf("不支持的架构: %s（支持 amd64 / arm64 / 386）", selfUpdateGOARCH))
+	}
+
+	exe, err := selfUpdateExecutable()
+	if err != nil {
+		return fail(5, fmt.Errorf("无法确定当前可执行文件路径: %w", err))
+	}
+	client := github.NewClient(st.runner, st.cfg.Github.UseGH, selfUpdateRepo, st.runner.Proxy)
+	if selfUpdateAPIBase != "" {
+		client.APIBase = selfUpdateAPIBase
+	}
+	rel, err := client.FetchLatestRelease()
+	if err != nil {
+		return fail(5, err)
+	}
+
+	latest := selfupdate.NormalizeVersion(rel.TagName)
+	current := selfupdate.NormalizeVersion(Version)
+	if current == "" {
+		current = "dev"
+	}
+	result := selfUpdateResult{Current: current, Latest: latest, Path: exe}
+	if !selfupdate.IsNewer(latest, current) {
+		if st.jsonOut {
+			_ = ui.JSON(os.Stdout, result)
+		} else {
+			fmt.Printf("当前已是最新版本 %s\n", current)
+		}
+		return nil
+	}
+
+	result.Available = true
+	zipName, sumsName := selfupdate.AssetNames(latest, selfUpdateGOARCH)
+	result.Asset = zipName
+	zipAsset, ok := findReleaseAsset(rel.Assets, zipName)
+	if !ok {
+		return fail(5, fmt.Errorf("Release %s 中缺少资产 %s", rel.TagName, zipName))
+	}
+	sumsAsset, ok := findReleaseAsset(rel.Assets, sumsName)
+	if !ok {
+		return fail(5, fmt.Errorf("Release %s 中缺少资产 %s", rel.TagName, sumsName))
+	}
+
+	if check || (st.jsonOut && !yes) {
+		if st.jsonOut {
+			_ = ui.JSON(os.Stdout, result)
+		} else {
+			fmt.Printf("发现新版本: %s -> %s（%s）\n", current, latest, zipName)
+			fmt.Println("运行 scoop-sp self-update 进行更新")
+		}
+		return nil
+	}
+	if !yes {
+		if !selfUpdateIsTerminal() {
+			fmt.Println("已取消（非交互终端，使用 --yes 跳过确认）")
+			return nil
+		}
+		if !ui.Confirm(fmt.Sprintf("确认更新 scoop-sp %s -> %s？", current, latest)) {
+			fmt.Println("已取消")
+			return nil
+		}
+	}
+
+	tmpDir, err := os.MkdirTemp("", "scoop-sp-selfupdate-*")
+	if err != nil {
+		return fail(5, fmt.Errorf("创建临时目录失败: %w", err))
+	}
+	defer os.RemoveAll(tmpDir)
+
+	sumsPath := filepath.Join(tmpDir, sumsName)
+	if _, err := client.DownloadToFile(sumsAsset.BrowserDownloadURL, sumsPath); err != nil {
+		return fail(5, fmt.Errorf("下载校验文件 %s 失败: %w", sumsName, err))
+	}
+	sumsData, err := os.ReadFile(sumsPath)
+	if err != nil {
+		return fail(5, fmt.Errorf("读取校验文件失败: %w", err))
+	}
+	want, ok := selfupdate.ParseChecksums(string(sumsData))[zipName]
+	if !ok {
+		return fail(5, fmt.Errorf("校验文件 %s 中没有 %s 的 SHA256", sumsName, zipName))
+	}
+	zipPath := filepath.Join(tmpDir, zipName)
+	got, err := client.DownloadToFile(zipAsset.BrowserDownloadURL, zipPath)
+	if err != nil {
+		return fail(5, fmt.Errorf("下载 %s 失败: %w", zipName, err))
+	}
+	if !strings.EqualFold(got, want) {
+		return fail(5, fmt.Errorf("%s SHA256 校验失败: 期望 %s，实际 %s", zipName, want, got))
+	}
+
+	newExe, err := selfupdate.ExtractExecutable(zipPath, "scoop-sp.exe", filepath.Dir(exe))
+	if err != nil {
+		return fail(5, err)
+	}
+	leftover, err := selfupdate.ReplaceExecutable(exe, newExe)
+	if err != nil {
+		_ = os.Remove(newExe)
+		return fail(5, err)
+	}
+
+	result.Updated = true
+	var notes []string
+	if looksLikeScoopInstall(exe) {
+		notes = append(notes, "检测到通过 Scoop 安装，可稍后运行 scoop update scoop-sp 同步版本记录。")
+	}
+	if leftover != "" {
+		notes = append(notes, fmt.Sprintf("旧版本文件保留在 %s，下次更新时会自动清理。", leftover))
+	}
+	result.Note = strings.Join(notes, " ")
+	if st.jsonOut {
+		_ = ui.JSON(os.Stdout, result)
+		return nil
+	}
+	fmt.Printf("%s 已更新 scoop-sp %s -> %s\n", ui.Green(st.color, "✓"), current, latest)
+	fmt.Printf("路径: %s\n", exe)
+	for _, note := range notes {
+		fmt.Println(note)
+	}
+	return nil
+}
+
+func findReleaseAsset(assets []github.Asset, name string) (github.Asset, bool) {
+	for _, a := range assets {
+		if a.Name == name {
+			return a, true
+		}
+	}
+	return github.Asset{}, false
+}
+
+func looksLikeScoopInstall(path string) bool {
+	norm := strings.ToLower(strings.ReplaceAll(path, `\`, "/"))
+	return strings.Contains(norm, "/apps/scoop-sp/")
+}

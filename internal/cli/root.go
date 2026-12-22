@@ -109,6 +109,8 @@ func newRootCmd() *cobra.Command {
   scoop-sp hold nu                     锁定软件，阻止自动更新
   scoop-sp unhold nu                   解除锁定
   scoop-sp status                      查看可更新的软件
+  scoop-sp self-update --check         检查 scoop-sp 自身是否有新版本
+  scoop-sp self-update --yes           更新 scoop-sp 自身
   scoop-sp prefix nu                   输出已安装软件的路径
   scoop-sp which nu                    定位 Scoop shim 指向的文件
   scoop-sp info nu                     查看应用安装状态与本地清单信息
@@ -148,6 +150,7 @@ func newRootCmd() *cobra.Command {
 		newWhichCmd(),
 		newInfoCmd(),
 		newUpdateCmd(),
+		newSelfUpdateCmd(),
 		newCleanCmd(),
 		newManifestCmd(),
 		newSourceCmd(),

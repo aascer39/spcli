@@ -13,6 +13,7 @@
 - `hold` / `unhold`：锁定/解除锁定软件，阻止或恢复 `scoop update` 更新（支持 `-g`）
 - `search` / `list` / `status` / `update`：搜索、查看安装列表、检查过期软件与更新。运行 `status` 时，如果确认 Scoop 或 bucket 过期，会自动执行一次 `scoop update`，然后显示可更新的软件。加上 `--json`、`--local` 或 `--offline` 可跳过自动更新。前三个命令均支持 `--official` 调用官方 Scoop。
 - `clean`：清理 Scoop 下载缓存与旧版本目录，支持 `--dry-run` 预览
+- `self-update`：从 GitHub Releases 检查并更新 `scoop-sp` 自身（校验 SHA256 后替换当前 exe），支持 `--check`、`--yes`、`--json`
 - `manifest`：校验清单、运行 `checkver -Update` 补全版本与哈希、同步 README 软件表、提交并推送到个人 bucket 仓库；`manifest add --github owner/repo` 可从 GitHub 最新 Release 自动生成清单；`manifest add <bucket>/<app>` 从上游 bucket 拉取清单并记录上游来源，`manifest sync` 检查并同步上游修改
 - `bucket`：同步本地仓库 clone 与本机 Scoop bucket
 - `source`（别名 `upstream`）：查看或切换已安装软件的上游 bucket，无需重装
@@ -112,6 +113,7 @@ scoop-sp
 ├── which <command> [--json] [--official]
 ├── info <app|bucket/app> [--json] [--official]
 ├── update [app...] [--all]
+├── self-update [--check] [--yes]
 ├── clean [cache|apps|all] [--dry-run] [--yes] [--keep N]
 ├── manifest
 │   ├── add <manifest.json|url|bucket/app> [--from-bucket <bucket>/<app>] [--github <owner/repo>] [--name N] [--repo owner/repo] [--ref R] [--sync-mode full|script-only] [--no-track] [--no-push] [--verify]
@@ -162,6 +164,8 @@ scoop-sp info nu
 scoop-sp info main/nu --json
 scoop-sp bucket list
 scoop-sp bucket list --json
+scoop-sp self-update --check
+scoop-sp self-update --yes
 scoop-sp clean all --dry-run
 scoop-sp clean cache --keep 5 --yes
 scoop-sp manifest add .\mytool.json
@@ -293,6 +297,24 @@ scoop-sp source nu aascer --update   # 切换后立即 scoop update nu，从新�
 - `clean all`：两者都做。
 - 不会触碰 `persist/`、`shims/` 与 `buckets/` 中的文件。
 
+## 自我更新（self-update）
+
+`scoop-sp self-update` 从 GitHub Releases（`aascer39/spcli`）检查并安装自身的新版本，不依赖 Scoop bucket 清单或 PowerShell：
+
+```pwsh
+scoop-sp self-update --check      # 只检查是否有新版本
+scoop-sp self-update              # 确认后下载并替换当前 exe
+scoop-sp self-update --yes        # 跳过确认直接更新
+scoop-sp self-update --yes --json # 输出 JSON
+```
+
+- 仅支持 Windows；按当前架构选择 `scoop-sp_<version>_windows_<amd64|arm64|386>.zip`，并下载同版本 `scoop-sp_<version>_checksums.txt` 校验 SHA256，校验失败不会修改现有 exe。
+- 从 zip 提取 `scoop-sp.exe` 到当前 exe 同目录后原子替换：当前 exe 先改名为 `scoop-sp.exe.old`，失败时回滚。运行中的旧 exe 无法立即删除时会保留 `.old`，下次更新自动清理。
+- 已是最新时退出码 0，不下载资产。`--check` 只检查不下载；`--json` 不弹确认，未加 `--yes` 时等同检查；非交互终端未加 `--yes` 时取消。
+- 若 exe 位于 Scoop 的 `apps\scoop-sp\` 下，更新后会提示可运行 `scoop update scoop-sp` 同步 Scoop 的版本记录。
+- `--json` 输出 `{current, latest, available, updated, asset?, path, note?}`。平台不支持退出码 1，网络/校验/解压/替换失败退出码 5。
+- 现有 `scoop-sp update` 仍只转发 `scoop update`，不会触发自我更新。
+
 ## 退出码
 
 | 退出码 | 含义 |
@@ -317,6 +339,7 @@ spcli/
 │   ├── manifest/              # 清单校验、schema 校验、README 软件表同步
 │   ├── repo/                  # 个人 bucket 仓库的 clone/pull/commit/push 与锁
 │   ├── clean/                 # 缓存与旧版本清理计划
+│   ├── selfupdate/            # 自我更新：版本比较、校验、解压与替换
 │   └── ui/                    # 表格、JSON、确认与颜色
 └── go.mod
 ```

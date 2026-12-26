@@ -13,7 +13,7 @@
 - `hold` / `unhold`：锁定/解除锁定软件，阻止或恢复 `scoop update` 更新（支持 `-g`）
 - `search` / `list` / `status` / `update`：搜索、查看安装列表、检查过期软件与更新。运行 `status` 时，如果确认 Scoop 或 bucket 过期，会自动执行一次 `scoop update`，然后显示可更新的软件。加上 `--json`、`--local` 或 `--offline` 可跳过自动更新。前三个命令均支持 `--official` 调用官方 Scoop。
 - `clean`：清理 Scoop 下载缓存与旧版本目录，支持 `--dry-run` 预览
-- `self-update`：从 GitHub Releases 检查并更新 `scoop-sp` 自身（校验 SHA256 后替换当前 exe），支持 `--check`、`--yes`、`--json`
+- `self-update`：从 GitHub Releases 检查并更新 `scoop-sp` 自身（校验 SHA256 后按安装方式替换 exe 或切换 Scoop 版本目录），支持 `--check`、`--yes`、`--json`
 - `manifest`：校验清单、运行 `checkver -Update` 补全版本与哈希、同步 README 软件表、提交并推送到个人 bucket 仓库；`manifest add --github owner/repo` 可从 GitHub 最新 Release 自动生成清单；`manifest add <bucket>/<app>` 从上游 bucket 拉取清单并记录上游来源，`manifest sync` 检查并同步上游修改
 - `bucket`：同步本地仓库 clone 与本机 Scoop bucket
 - `source`（别名 `upstream`）：查看或切换已安装软件的上游 bucket，无需重装
@@ -330,9 +330,9 @@ scoop-sp self-update --yes --json # 输出 JSON
 ```
 
 - 仅支持 Windows；按当前架构选择 `scoop-sp_<version>_windows_<amd64|arm64|386>.zip`，并下载同版本 `scoop-sp_<version>_checksums.txt` 校验 SHA256，校验失败不会修改现有 exe。
-- 从 zip 提取 `scoop-sp.exe` 到当前 exe 同目录后原子替换：当前 exe 先改名为 `scoop-sp.exe.old`，失败时回滚。运行中的旧 exe 无法立即删除时会保留 `.old`，下次更新自动清理。
+- 从 zip 提取 `scoop-sp.exe` 并校验其为 Windows 可执行文件；通过 Scoop 安装时（`apps\scoop-sp\current\scoop-sp.exe` 且 `current` 为目录联接）会创建 `<version>` 目录、写入更新后的 `scoop-manifest.json` 与 `scoop-install.json`、切换 `current` 联接，版本记录随即生效，无需再运行 `scoop update scoop-sp`。其他安装方式仍原子替换当前 exe（`scoop-sp.exe.old` 保留到下次自动清理）。
 - 已是最新时退出码 0，不下载资产。`--check` 只检查不下载；`--json` 不弹确认，未加 `--yes` 时等同检查；非交互终端未加 `--yes` 时取消。
-- 若 exe 位于 Scoop 的 `apps\scoop-sp\` 下，更新后会提示可运行 `scoop update scoop-sp` 同步 Scoop 的版本记录。
+- 无法识别为 Scoop 标准链接布局但位于 `apps\scoop-sp\` 下时，仍替换当前 exe 并提示可运行 `scoop update scoop-sp` 同步版本记录。
 - `--json` 输出 `{current, latest, available, updated, asset?, path, note?}`。平台不支持退出码 1，网络/校验/解压/替换失败退出码 5。
 - `scoop-sp update`（含 `--all` 和指定应用）成功执行 `scoop update` 后，会检查管理的个人 bucket 仓库本地 clone 与 Scoop bucket 目录中的 `bucket/scoop-sp.json`；任一处的版本比当前版本新时自动执行自我更新，失败只打印警告、不影响原命令退出码。
 - 直接运行 `scoop-sp update` 会在同步后用本地清单显示软件状态，无需再运行 `scoop-sp status`。显式指定软件名或 `--all` 时执行相应的软件升级。

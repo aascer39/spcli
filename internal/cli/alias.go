@@ -58,7 +58,7 @@ func newAliasInstallCmd() *cobra.Command {
 					fmt.Printf("%s sp 别名已存在: %s\n", ui.Cyan(c, "i"), p)
 				}
 			}
-			fmt.Println("新开 PowerShell 窗口后即可使用 sp")
+			terminal().Hint("新开 PowerShell 窗口后即可使用 sp")
 			return nil
 		},
 	}

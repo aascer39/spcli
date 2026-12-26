@@ -2,7 +2,6 @@ package cli
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -17,15 +16,17 @@ func newDoctorCmd() *cobra.Command {
 		Short: "检查运行环境（scoop / git / pwsh / gh / 代理 / bucket）",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c := st.color
+			view := terminal()
+			view.Section("运行环境检查")
 			failures := 0
 			report := func(ok bool, label, detail, hint string) {
 				if ok {
-					fmt.Printf("%s %-8s %s\n", ui.Green(c, "✓"), label, detail)
+					view.Check(ui.Green(c, "✓"), label, detail)
 				} else {
 					failures++
-					fmt.Printf("%s %-8s %s\n", ui.Red(c, "✗"), label, detail)
+					view.Check(ui.Red(c, "✗"), label, detail)
 					if hint != "" {
-						fmt.Printf("  %s %s\n", ui.Yellow(c, "→"), hint)
+						view.Hint(hint)
 					}
 				}
 			}
@@ -69,7 +70,7 @@ func newDoctorCmd() *cobra.Command {
 			if st.runner.Proxy != "" {
 				report(true, "proxy", st.runner.Proxy, "")
 			} else {
-				fmt.Printf("%s %-8s %s\n", ui.Yellow(c, "-"), "proxy", "未配置（直连）")
+				view.Check(ui.Yellow(c, "·"), "proxy", "未配置（直连）")
 			}
 
 			// bucket
@@ -97,12 +98,13 @@ func newDoctorCmd() *cobra.Command {
 			if sp := st.sc.SchemaPath(); sp != "" {
 				report(true, "schema", sp, "")
 			} else {
-				fmt.Printf("%s %-8s %s\n", ui.Yellow(c, "-"), "schema", "未找到 Scoop schema.json，将只做基础校验")
+				view.Check(ui.Yellow(c, "·"), "schema", "未找到 Scoop schema.json，将只做基础校验")
 			}
 
 			if failures > 0 {
 				return fail(3, fmt.Errorf("%d 项检查未通过", failures))
 			}
+			view.Success("环境检查通过")
 			return nil
 		},
 	}
@@ -127,5 +129,3 @@ func shortText(s string, max int) string {
 	}
 	return string(runes[:max-1]) + "…"
 }
-
-var _ = os.Stdout

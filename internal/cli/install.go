@@ -137,14 +137,15 @@ func newSearchCmd() *cobra.Command {
 				return ui.JSON(os.Stdout, rows)
 			}
 			if len(results) == 0 {
-				fmt.Println("没有找到匹配的软件")
+				terminal().Empty("没有找到匹配的软件")
 				return nil
 			}
 			rows := make([][]string, 0, len(results))
 			for _, m := range results {
 				rows = append(rows, []string{m.Name, m.Bucket, m.Version, shortText(m.Description, 60)})
 			}
-			ui.Table(os.Stdout, []string{"Name", "Bucket", "Version", "Description"}, rows)
+			terminal().Table("搜索结果", []string{"Name", "Bucket", "Version", "Description"}, rows)
+			terminal().Next("运行 scoop-sp info <名称> 查看详情，或用 scoop-sp install <bucket>/<名称> 安装。")
 			return nil
 		},
 	}

@@ -64,35 +64,37 @@ func printInfo(r scoop.InfoResult) {
 	if r.Deprecated {
 		name += " (DEPRECATED)"
 	}
-	fmt.Printf("Name:             %s\n", name)
+	view := terminal()
+	view.Section("软件详情")
+	view.Field("Name", name)
 	if r.Description != "" {
-		fmt.Printf("Description:      %s\n", r.Description)
+		view.Field("Description", r.Description)
 	}
 	switch {
 	case r.InstallUnknown:
-		fmt.Printf("Installed:        未知: %s\n", r.InstallError)
+		view.Field("Installed", "未知: "+r.InstallError)
 	case r.Installed:
 		scope := "user"
 		if r.Global {
 			scope = "global"
 		}
-		fmt.Printf("Installed:        %s (%s)\n", r.InstalledVersion, scope)
+		view.Field("Installed", fmt.Sprintf("%s (%s)", r.InstalledVersion, scope))
 	default:
-		fmt.Printf("Installed:        未安装\n")
+		view.Field("Installed", "未安装")
 	}
 	if r.Installed && !r.InstallUnknown {
 		if r.Source != "" {
-			fmt.Printf("Source:           %s\n", r.Source)
+			view.Field("Source", r.Source)
 		}
 		if r.Architecture != "" {
-			fmt.Printf("Architecture:     %s\n", r.Architecture)
+			view.Field("Architecture", r.Architecture)
 		}
-		fmt.Printf("Hold:             %v\n", r.Hold)
+		view.Field("Hold", r.Hold)
 		if r.Failed {
-			fmt.Printf("Failed:           true\n")
+			view.Field("Failed", true)
 		}
 		if r.URL != "" && r.Bucket != "" {
-			fmt.Printf("URL:              %s\n", r.URL)
+			view.Field("URL", r.URL)
 		}
 	}
 	switch r.ManifestStatus {
@@ -101,30 +103,30 @@ func printInfo(r scoop.InfoResult) {
 		if src == "" {
 			src = "-"
 		}
-		fmt.Printf("Manifest:         %s %s\n", src, r.ManifestVersion)
+		view.Field("Manifest", fmt.Sprintf("%s %s", src, r.ManifestVersion))
 		if r.ManifestPath != "" {
-			fmt.Printf("Manifest Path:    %s\n", r.ManifestPath)
+			view.Field("Manifest Path", r.ManifestPath)
 		}
 		if r.Homepage != "" {
-			fmt.Printf("Website:          %s\n", r.Homepage)
+			view.Field("Website", r.Homepage)
 		}
 		deps := "-"
 		if len(r.Depends) > 0 {
 			deps = strings.Join(r.Depends, ", ")
 		}
-		fmt.Printf("Dependencies:     %s\n", deps)
+		view.Field("Dependencies", deps)
 	case "missing":
 		if r.ManifestSource != "" {
-			fmt.Printf("Manifest:         %s (未找到清单)\n", r.ManifestSource)
+			view.Field("Manifest", r.ManifestSource+" (未找到清单)")
 		} else {
-			fmt.Println("Manifest:         未找到清单")
+			view.Field("Manifest", "未找到清单")
 		}
 	case "error":
-		fmt.Printf("Manifest:         读取失败: %s\n", r.ManifestError)
+		view.Field("Manifest", "读取失败: "+r.ManifestError)
 	default:
-		fmt.Printf("Manifest:         未知: %s\n", r.ManifestError)
+		view.Field("Manifest", "未知: "+r.ManifestError)
 	}
 	if len(r.Candidates) > 1 {
-		fmt.Printf("Candidates:       %s\n", strings.Join(r.Candidates, ", "))
+		view.Field("Candidates", strings.Join(r.Candidates, ", "))
 	}
 }

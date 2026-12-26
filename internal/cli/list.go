@@ -162,15 +162,22 @@ func newListCmd() *cobra.Command {
 			if len(table) == 0 {
 				switch {
 				case outdated:
-					fmt.Println("没有可更新的软件")
+					terminal().Empty("没有可更新的软件")
 				case query != "":
-					fmt.Println("没有匹配的软件")
+					terminal().Empty("没有匹配的软件")
 				default:
-					fmt.Println("没有已安装的软件")
+					terminal().Empty("没有已安装的软件")
 				}
 				return nil
 			}
-			ui.Table(os.Stdout, []string{"Name", "Version", "Source", "Updated", "Info"}, table)
+			title := "已安装软件"
+			if outdated {
+				title = "可更新的软件"
+			}
+			terminal().Table(title, []string{"Name", "Version", "Source", "Updated", "Info"}, table)
+			if outdated {
+				terminal().Next("运行 scoop-sp update <名称> 升级指定软件。")
+			}
 			return nil
 		},
 	}

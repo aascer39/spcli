@@ -52,18 +52,18 @@ func newBucketCmd() *cobra.Command {
 					return fail(5, err)
 				}
 				if noPush {
-					fmt.Println("README 已更新（未推送，--no-push）")
+					terminal().Success("README 已更新（未推送，--no-push）")
 				} else if err := st.repo.Push(); err != nil {
 					return fail(5, err)
 				} else {
-					fmt.Println("README 已更新并推送")
+					terminal().Success("README 已更新并推送")
 				}
 			}
 
 			if err := st.runner.Stream("scoop", "update"); err != nil {
 				return fail(3, fmt.Errorf("scoop update 失败: %w", err))
 			}
-			fmt.Println("bucket 同步完成")
+			terminal().Success("bucket 同步完成")
 			return nil
 		},
 	}
@@ -112,10 +112,9 @@ func newBucketCmd() *cobra.Command {
 				return ui.JSON(os.Stdout, info)
 			}
 
-			c := st.color
-			line := func(k string, v any) {
-				fmt.Printf("%-18s %v\n", k+":", v)
-			}
+			view := terminal()
+			view.Section("个人 bucket")
+			line := view.Field
 			line("bucket", personal)
 			line("仓库地址", st.cfg.Bucket.Repo)
 			line("本地仓库", st.repo.Dir)
@@ -124,24 +123,24 @@ func newBucketCmd() *cobra.Command {
 				line("本地 HEAD", st.repo.Head())
 				if rh, ok := info["remote_head"].(string); ok && rh != "" {
 					if rh == st.repo.Head() {
-						fmt.Printf("%-18s %s %s\n", "远端 HEAD:", rh, ui.Green(c, "(同步)"))
+						line("远端 HEAD", rh+" (同步)")
 					} else {
-						fmt.Printf("%-18s %s %s\n", "远端 HEAD:", rh, ui.Yellow(c, "(不一致，可执行 scoop-sp bucket sync)"))
+						view.WarningField("远端 HEAD", rh+" (不一致，可执行 scoop-sp bucket sync)")
 					}
 				}
 				if dirty, _ := info["dirty"].(bool); dirty {
-					line("工作区", ui.Yellow(c, "有未提交改动"))
+					view.WarningField("工作区", "有未提交改动")
 				} else {
 					line("工作区", "干净")
 				}
 				line("仓库清单数", info["clone_manifests"])
 			} else {
-				line("本地仓库", ui.Red(c, "不存在（执行 scoop-sp bucket sync 克隆）"))
+				view.WarningField("本地仓库", "不存在（执行 scoop-sp bucket sync 克隆）")
 			}
 			if st.sc.HasBucket(personal) {
 				line("Scoop bucket", fmt.Sprintf("已注册（%d 个清单，HEAD %v）", info["scoop_manifests"], info["scoop_head"]))
 			} else {
-				line("Scoop bucket", ui.Red(c, "未注册"))
+				view.WarningField("Scoop bucket", "未注册")
 			}
 			return nil
 		},
@@ -231,10 +230,10 @@ func newBucketListCmd() *cobra.Command {
 				return ui.JSON(os.Stdout, rows)
 			}
 			if len(table) == 0 {
-				fmt.Println("没有已安装的 bucket")
+				terminal().Empty("没有已安装的 bucket")
 				return nil
 			}
-			ui.Table(os.Stdout, []string{"Name", "Source", "Updated", "Manifests"}, table)
+			terminal().Table("已注册的 bucket", []string{"Name", "Source", "Updated", "Manifests"}, table)
 			return nil
 		},
 	}

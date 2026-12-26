@@ -36,8 +36,8 @@ func newUninstallCmd() *cobra.Command {
 				return fail(2, fmt.Errorf("没有可卸载的软件（未安装: %s）", strings.Join(missing, ", ")))
 			}
 
-			if !yes && !ui.Confirm(fmt.Sprintf("确认卸载 %s？", strings.Join(targets, ", "))) {
-				fmt.Println("已取消")
+			if !yes && !ui.Confirm(st.color, fmt.Sprintf("确认卸载 %s？", strings.Join(targets, ", "))) {
+				terminal().Empty("已取消")
 				return nil
 			}
 

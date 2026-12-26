@@ -165,7 +165,7 @@ func newManifestAddCmd() *cobra.Command {
 				gen, gerr := github.Generate(client, github.GenerateOptions{
 					AppName: name,
 					Progress: func(msg string) {
-						fmt.Println(msg)
+						terminal().Step("%s", msg)
 					},
 				})
 				if gerr != nil {
@@ -176,7 +176,7 @@ func newManifestAddCmd() *cobra.Command {
 				}
 				data = gen.Data
 				defaultName = gen.Name
-				fmt.Printf("已生成清单: %s %s（%d 个架构）\n", gen.Name, gen.Version, len(gen.Assets))
+				terminal().Success("已生成清单: %s %s（%d 个架构）", gen.Name, gen.Version, len(gen.Assets))
 			} else if fromBucket != "" {
 				srcBucket, app, ok := parseBucketApp(fromBucket)
 				if !ok {
@@ -192,7 +192,7 @@ func newManifestAddCmd() *cobra.Command {
 					src.SyncMode = mode
 					trackedSource = &src
 				}
-				fmt.Printf("已从上游 %s/%s 拉取清单: %s\n", srcBucket, app, src.Path)
+				terminal().Success("已从上游 %s/%s 拉取清单: %s", srcBucket, app, src.Path)
 			} else {
 				src := args[0]
 				if strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "https://") {
@@ -241,7 +241,7 @@ func newManifestAddCmd() *cobra.Command {
 				st.repo.RestorePaths("README.md")
 			}
 
-			fmt.Printf("校验清单 %s...\n", defaultName)
+			terminal().Step("校验清单 %s...", defaultName)
 			if errs, warns := validateManifest(data, defaultName); len(errs) > 0 {
 				rollback()
 				for _, e := range errs {
@@ -254,7 +254,7 @@ func newManifestAddCmd() *cobra.Command {
 				}
 			}
 
-			fmt.Printf("运行 checkver -Update 补全 %s 的版本与哈希...\n", defaultName)
+			terminal().Step("运行 checkver -Update 补全 %s 的版本与哈希...", defaultName)
 			if err := runCheckver(defaultName); err != nil {
 				rollback()
 				return fail(4, fmt.Errorf("checkver 更新失败: %w", err))
@@ -286,7 +286,7 @@ func newManifestAddCmd() *cobra.Command {
 			}
 
 			if verify {
-				fmt.Println("本地试装验证...")
+				terminal().Step("本地试装验证...")
 				if err := st.runner.Stream("scoop", "install", dest); err != nil {
 					rollback()
 					return fail(execx.ExitCode(err), fmt.Errorf("本地试装失败"))
@@ -316,12 +316,12 @@ func newManifestAddCmd() *cobra.Command {
 			}
 			fmt.Printf("%s 已添加 %s %s（%s）\n", ui.Green(st.color, "✓"), defaultName, meta.Version, relPath)
 			if pushed {
-				fmt.Println("推送完成，同步本机 Scoop bucket...")
+				terminal().Step("推送完成，同步本机 Scoop bucket...")
 				if err := st.runner.Stream("scoop", "update"); err != nil {
 					fmt.Fprintf(os.Stderr, "  %s scoop update 失败（稍后可手动执行）: %v\n", ui.Yellow(st.color, "!"), err)
 				}
 			} else {
-				fmt.Println("未推送（--no-push），改动已提交到本地仓库")
+				terminal().Success("未推送（--no-push），改动已提交到本地仓库")
 			}
 			return nil
 		},
@@ -380,7 +380,7 @@ func newManifestUpdateCmd() *cobra.Command {
 				return fail(5, err)
 			}
 			if !changed {
-				fmt.Println("所有清单均为最新版本")
+				terminal().Success("所有清单均为最新版本")
 				return nil
 			}
 
@@ -396,7 +396,7 @@ func newManifestUpdateCmd() *cobra.Command {
 				return fail(5, err)
 			}
 			if noPush {
-				fmt.Println("清单已更新并提交（--no-push，未推送）")
+				terminal().Success("清单已更新并提交（--no-push，未推送）")
 				return nil
 			}
 			if err := st.repo.Push(); err != nil {
@@ -437,7 +437,7 @@ func newManifestValidateCmd() *cobra.Command {
 				slices.Sort(names)
 			}
 			if len(names) == 0 {
-				fmt.Println("没有可校验的清单")
+				terminal().Empty("没有可校验的清单")
 				return nil
 			}
 
@@ -467,7 +467,7 @@ func newManifestValidateCmd() *cobra.Command {
 			if failed > 0 {
 				return fail(4, fmt.Errorf("%d 个清单校验失败", failed))
 			}
-			fmt.Printf("全部通过（%d 个清单）\n", len(names))
+			terminal().Success("全部通过（%d 个清单）", len(names))
 			return nil
 		},
 	}
@@ -546,7 +546,7 @@ func newManifestListCmd() *cobra.Command {
 					}
 					rows = append(rows, []string{m.Name, m.Version, up, mode, synced})
 				}
-				ui.Table(os.Stdout, []string{"Name", "Version", "Upstream", "Mode", "SyncedAt"}, rows)
+				terminal().Table("上游跟踪", []string{"Name", "Version", "Upstream", "Mode", "SyncedAt"}, rows)
 				return nil
 			}
 
@@ -572,7 +572,7 @@ func newManifestListCmd() *cobra.Command {
 					shortText(m.Description, 55),
 				})
 			}
-			ui.Table(os.Stdout, []string{"Name", "Version", "checkver", "autoupdate", "Description"}, rows)
+			terminal().Table("软件清单", []string{"Name", "Version", "checkver", "autoupdate", "Description"}, rows)
 			return nil
 		},
 	}

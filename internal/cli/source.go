@@ -102,10 +102,10 @@ func showSourceList() error {
 		return ui.JSON(os.Stdout, rows)
 	}
 	if len(table) == 0 {
-		fmt.Println("没有已安装的软件")
+		terminal().Empty("没有已安装的软件")
 		return nil
 	}
-	ui.Table(os.Stdout, []string{"App", "Source", "Arch", "Hold"}, table)
+	terminal().Table("软件来源", []string{"App", "Source", "Arch", "Hold"}, table)
 	return nil
 }
 
@@ -126,20 +126,22 @@ func showSourceApp(app string) error {
 			"candidates":   candidates,
 		})
 	}
-	fmt.Printf("App:          %s\n", app)
+	view := terminal()
+	view.Section("软件来源")
+	view.Field("App", app)
 	src := info.Source()
 	if src == "" {
 		src = "-"
 	}
-	fmt.Printf("Source:       %s\n", src)
+	view.Field("Source", src)
 	if info.URL != "" {
-		fmt.Printf("URL:          %s\n", info.URL)
+		view.Field("URL", info.URL)
 	}
-	fmt.Printf("Architecture: %s\n", info.Architecture)
-	fmt.Printf("Hold:         %v\n", info.Hold)
-	fmt.Printf("Metadata:     %s\n", info.Path)
+	view.Field("Architecture", info.Architecture)
+	view.Field("Hold", info.Hold)
+	view.Field("Metadata", info.Path)
 	if len(candidates) == 0 {
-		fmt.Println("提供该软件的 bucket: （无）")
+		view.Field("提供该软件的 bucket", "（无）")
 		return nil
 	}
 	marked := make([]string, 0, len(candidates))
@@ -150,7 +152,7 @@ func showSourceApp(app string) error {
 			marked = append(marked, b)
 		}
 	}
-	fmt.Printf("提供该软件的 bucket: %s\n", strings.Join(marked, ", "))
+	view.Field("提供该软件的 bucket", strings.Join(marked, ", "))
 	return nil
 }
 
@@ -245,7 +247,7 @@ func runSourceAll(bucket string, dryRun, runUpdate, yes bool) error {
 				"bucket": bucket, "dry_run": true, "plans": plans, "skipped": skipped,
 			})
 		}
-		if len(plans) > 0 && !yes && !ui.Confirm(fmt.Sprintf("确认把以上 %d 个软件的上游切换到 %s？", len(plans), bucket)) {
+		if len(plans) > 0 && !yes && !ui.Confirm(st.color, fmt.Sprintf("确认把以上 %d 个软件的上游切换到 %s？", len(plans), bucket)) {
 			return ui.JSON(os.Stdout, map[string]any{
 				"bucket": bucket, "cancelled": true, "plans": plans, "skipped": skipped,
 			})
@@ -267,7 +269,7 @@ func runSourceAll(bucket string, dryRun, runUpdate, yes bool) error {
 		}
 		rows = append(rows, []string{p.App, from, p.To})
 	}
-	ui.Table(os.Stdout, []string{"App", "From", "To"}, rows)
+	terminal().Table("切换预览", []string{"App", "From", "To"}, rows)
 	if len(skipped) > 0 {
 		fmt.Printf("跳过（缺少元数据或目标 bucket 无清单）: %s\n", strings.Join(skipped, ", "))
 	}
@@ -275,8 +277,8 @@ func runSourceAll(bucket string, dryRun, runUpdate, yes bool) error {
 		fmt.Printf("%s 预览模式（--dry-run），未做任何修改\n", ui.Cyan(st.color, "i"))
 		return nil
 	}
-	if !yes && !ui.Confirm(fmt.Sprintf("确认把以上 %d 个软件的上游切换到 %s？", len(plans), bucket)) {
-		fmt.Println("已取消")
+	if !yes && !ui.Confirm(st.color, fmt.Sprintf("确认把以上 %d 个软件的上游切换到 %s？", len(plans), bucket)) {
+		terminal().Empty("已取消")
 		return nil
 	}
 	return applySourceAll(bucket, plans, skipped, runUpdate)

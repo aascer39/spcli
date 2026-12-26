@@ -38,7 +38,7 @@ func newConfigCmd() *cobra.Command {
 			if err := cfg.Save(path); err != nil {
 				return fail(5, err)
 			}
-			fmt.Printf("已生成配置文件: %s\n", path)
+			terminal().Success("已生成配置文件: %s", path)
 			return nil
 		},
 	}
@@ -65,9 +65,11 @@ func newConfigCmd() *cobra.Command {
 				}
 				return ui.JSON(os.Stdout, m)
 			}
+			view := terminal().WithLabels(config.Keys())
+			view.Section("当前配置")
 			for _, k := range config.Keys() {
 				v, _ := st.cfg.Get(k)
-				fmt.Printf("%-24s %s\n", k, v)
+				view.Field(k, v)
 			}
 			return nil
 		},

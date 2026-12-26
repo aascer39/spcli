@@ -92,7 +92,7 @@ func runSelfUpdate(check, yes bool) error {
 		if st.jsonOut {
 			_ = ui.JSON(os.Stdout, result)
 		} else {
-			fmt.Printf("当前已是最新版本 %s\n", current)
+			terminal().Success("当前已是最新版本 %s", current)
 		}
 		return nil
 	}
@@ -120,11 +120,11 @@ func runSelfUpdate(check, yes bool) error {
 	}
 	if !yes {
 		if !selfUpdateIsTerminal() {
-			fmt.Println("已取消（非交互终端，使用 --yes 跳过确认）")
+			terminal().Empty("已取消（非交互终端，使用 --yes 跳过确认）")
 			return nil
 		}
-		if !ui.Confirm(fmt.Sprintf("确认更新 scoop-sp %s -> %s？", current, latest)) {
-			fmt.Println("已取消")
+		if !ui.Confirm(st.color, fmt.Sprintf("确认更新 scoop-sp %s -> %s？", current, latest)) {
+			terminal().Empty("已取消")
 			return nil
 		}
 	}
@@ -180,7 +180,7 @@ func runSelfUpdate(check, yes bool) error {
 		return nil
 	}
 	fmt.Printf("%s 已更新 scoop-sp %s -> %s\n", ui.Green(st.color, "✓"), current, latest)
-	fmt.Printf("路径: %s\n", exe)
+	terminal().Field("路径", exe)
 	for _, note := range notes {
 		fmt.Println(note)
 	}

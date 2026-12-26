@@ -172,9 +172,13 @@ scoop update，再用最新清单列出可更新的软件。不会自动升级�
 func printLocalStatus(statuses []scoop.AppStatus, suppressOK bool) {
 	c := st.color
 	rows := make([][]string, 0, len(statuses))
+	available := 0
 	for _, s := range statuses {
 		latest := ""
 		if s.Outdated {
+			if !s.Hold {
+				available++
+			}
 			latest = s.LatestVersion
 		}
 		var info []string
@@ -212,11 +216,19 @@ func printLocalStatus(statuses []scoop.AppStatus, suppressOK bool) {
 	}
 	if len(rows) == 0 {
 		if !suppressOK {
-			fmt.Printf("%s Everything is ok!\n", ui.Green(c, "✓"))
+			if ui.IsTerminal(os.Stdout) {
+				terminal().Success("软件状态正常，暂无需要处理的项目。")
+			} else {
+				fmt.Printf("%s Everything is ok!\n", ui.Green(c, "✓"))
+			}
 		}
 		return
 	}
-	ui.Table(os.Stdout, []string{"Name", "Installed Version", "Latest Version", "Missing Dependencies", "Info"}, rows)
+	view := terminal()
+	view.Table("需要关注的软件", []string{"Name", "Installed Version", "Latest Version", "Missing Dependencies", "Info"}, rows)
+	if available > 0 {
+		view.Next(fmt.Sprintf("%d 个软件可升级，运行 scoop-sp update <名称> 升级指定软件。", available))
+	}
 }
 
 type repoCheck struct {
@@ -523,6 +535,10 @@ func printRemoteUpdateSummary(scoopOutdated, bucketOutdated, networkFailure, upd
 	case bucketOutdated:
 		fmt.Printf("%s Scoop bucket(s) out of date. Run 'scoop update' to get the latest changes.\n", ui.Yellow(c, "WARN"))
 	case !networkFailure:
-		fmt.Printf("%s Scoop is up to date.\n", ui.Green(c, "✓"))
+		if ui.IsTerminal(os.Stdout) {
+			terminal().Success("Scoop 和 bucket 已是最新。")
+		} else {
+			fmt.Printf("%s Scoop is up to date.\n", ui.Green(c, "✓"))
+		}
 	}
 }

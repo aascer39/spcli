@@ -47,8 +47,13 @@ type appState struct {
 
 var st appState
 
+func terminal() ui.View {
+	return ui.New(os.Stdout, st.color)
+}
+
 // Execute runs the CLI and returns the process exit code.
 func Execute() int {
+	st.color = ui.ColorEnabled("auto")
 	cmd := newRootCmd()
 	err := cmd.Execute()
 	if err == nil {
@@ -57,11 +62,11 @@ func Execute() int {
 	var ee *exitErr
 	if errors.As(err, &ee) {
 		if ee.err != nil {
-			fmt.Fprintln(os.Stderr, "错误:", ee.err)
+			fmt.Fprintln(os.Stderr, ui.Red(st.color && ui.IsTerminal(os.Stderr), "错误:"), ee.err)
 		}
 		return ee.code
 	}
-	fmt.Fprintln(os.Stderr, "错误:", err)
+	fmt.Fprintln(os.Stderr, ui.Red(st.color && ui.IsTerminal(os.Stderr), "错误:"), err)
 	if strings.HasPrefix(err.Error(), "unknown command ") {
 		return 2
 	}
@@ -94,37 +99,11 @@ func newRootCmd() *cobra.Command {
 		Short:         "Scoop 个人 bucket 管理工具",
 		SilenceUsage:  true,
 		SilenceErrors: true,
-		Long: `scoop-sp 是一个封装 Scoop、git 与 GitHub 的命令行工具。
-
-它负责：
-  - 一键安装软件、查看过期软件与更新
-  - 清理 Scoop 下载缓存与旧版本
-  - 把用户清单校验、补全版本/哈希后提交到个人 bucket 仓库
-  - 同步个人 bucket 仓库与本机 Scoop
-
-常用示例：
-  scoop-sp doctor                      检查运行环境
-  scoop-sp install nu                  一键安装软件
-  scoop-sp uninstall nu                卸载软件
-  scoop-sp hold nu                     锁定软件，阻止自动更新
-  scoop-sp unhold nu                   解除锁定
-  scoop-sp status                      查看可更新的软件
-  scoop-sp self-update --check         检查 scoop-sp 自身是否有新版本
-  scoop-sp self-update --yes           更新 scoop-sp 自身
-  scoop-sp prefix nu                   输出已安装软件的路径
-  scoop-sp which nu                    定位 Scoop shim 指向的文件
-  scoop-sp info nu                     查看应用安装状态与本地清单信息
-  scoop-sp bucket list                 列出本机已注册的 bucket
-  scoop-sp clean all --dry-run         预览清理计划
-  scoop-sp manifest add .\mytool.json  添加清单到个人仓库
-  scoop-sp manifest add --github owner/repo  从 GitHub Release 自动生成清单
-  scoop-sp manifest add extras/magpie-ai     从上游 bucket 拉取清单并跟踪
-  scoop-sp manifest sync --all         同步上游清单修改
-  scoop-sp source                      查看已安装软件的上游 bucket
-  scoop-sp source nu aascer            切换 nu 的上游 bucket
-  scoop-sp bucket sync                 同步仓库与本机 bucket
-
-使用 "scoop-sp help <命令>" 查看某个命令的详细用法。`,
+		Example: `  scoop-sp search nu            搜索软件
+  scoop-sp install main/nu      从指定 bucket 安装
+  scoop-sp status               同步清单并查看更新
+  scoop-sp update nu            升级指定软件
+  scoop-sp clean all --dry-run  预览清理计划`,
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 			if cmd.Annotations["skipInit"] == "true" {
 				return nil
@@ -159,6 +138,7 @@ func newRootCmd() *cobra.Command {
 		newSourceCmd(),
 	)
 	wrapUsageErrors(root)
+	root.SetHelpFunc(renderHelp)
 	return root
 }
 
@@ -218,7 +198,7 @@ func initState(cmd *cobra.Command) error {
 	st.runner = runner
 	st.sc = sc
 	st.repo = repo.New(cfg, runner)
-	st.color = ui.ColorEnabled(cfg.UI.Color)
+	st.color = !st.jsonOut && ui.ColorEnabled(cfg.UI.Color)
 	return nil
 }
 
@@ -232,7 +212,7 @@ func newVersionCmd() *cobra.Command {
 				_ = ui.JSON(os.Stdout, map[string]string{"version": Version})
 				return
 			}
-			fmt.Printf("scoop-sp %s\n", Version)
+			fmt.Printf("%s %s\n", ui.Cyan(ui.ColorEnabled("auto"), "scoop-sp"), Version)
 		},
 	}
 }

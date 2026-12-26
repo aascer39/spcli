@@ -7,18 +7,7 @@ import (
 	"io"
 	"os"
 	"strings"
-	"text/tabwriter"
 )
-
-// Table prints a simple aligned table.
-func Table(w io.Writer, headers []string, rows [][]string) {
-	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, strings.Join(headers, "\t"))
-	for _, row := range rows {
-		fmt.Fprintln(tw, strings.Join(row, "\t"))
-	}
-	_ = tw.Flush()
-}
 
 // JSON writes indented JSON to w.
 func JSON(w io.Writer, v any) error {
@@ -38,8 +27,8 @@ func IsTerminal(f *os.File) bool {
 }
 
 // Confirm asks a yes/no question on stdin. Default is no.
-func Confirm(question string) bool {
-	fmt.Fprintf(os.Stderr, "%s [y/N] ", question)
+func Confirm(enabled bool, question string) bool {
+	fmt.Fprintf(os.Stderr, "%s %s [y/N] ", Yellow(enabled && IsTerminal(os.Stderr), "?"), question)
 	reader := bufio.NewReader(os.Stdin)
 	line, err := reader.ReadString('\n')
 	if err != nil && line == "" {

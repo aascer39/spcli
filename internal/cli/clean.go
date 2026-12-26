@@ -56,29 +56,28 @@ func newCleanCmd() *cobra.Command {
 			}
 
 			if mode == "cache" || mode == "all" {
-				fmt.Printf("缓存目录: %s\n", st.sc.CacheDir())
+				terminal().Field("缓存目录", st.sc.CacheDir())
 				if len(cacheRemove) == 0 {
-					fmt.Println("  没有需要清理的缓存文件")
+					terminal().Empty("  没有需要清理的缓存文件")
 				} else {
 					rows := make([][]string, 0, len(cacheRemove))
 					for _, f := range cacheRemove {
-						rows = append(rows, []string{clean.HumanBytes(f.Size), f.ModTime.Format("2006-01-02 15:04"), shortText(f.Path, 70)})
+						rows = append(rows, []string{clean.HumanBytes(f.Size), f.ModTime.Format("2006-01-02 15:04"), f.Path})
 					}
-					ui.Table(os.Stdout, []string{"Size", "Modified", "File"}, rows)
+					terminal().Table("下载缓存", []string{"Size", "Modified", "File"}, rows)
 					fmt.Printf("  共 %d 个文件，可释放 %s\n", len(cacheRemove), clean.HumanBytes(cacheFreed))
 				}
 			}
 
 			if mode == "apps" || mode == "all" {
 				if len(oldVersions) == 0 {
-					fmt.Println("旧版本目录: 没有需要清理的旧版本")
+					terminal().Empty("旧版本目录: 没有需要清理的旧版本")
 				} else {
-					fmt.Println("旧版本目录:")
 					rows := make([][]string, 0, len(oldVersions))
 					for _, v := range oldVersions {
-						rows = append(rows, []string{v.App, v.Version, clean.HumanBytes(v.Size), shortText(v.Path, 60)})
+						rows = append(rows, []string{v.App, v.Version, clean.HumanBytes(v.Size), v.Path})
 					}
-					ui.Table(os.Stdout, []string{"App", "Version", "Size", "Path"}, rows)
+					terminal().Table("旧版本", []string{"App", "Version", "Size", "Path"}, rows)
 					fmt.Printf("  共 %d 个旧版本，可释放 %s\n", len(oldVersions), clean.HumanBytes(appsFreed))
 				}
 			}
@@ -90,11 +89,11 @@ func newCleanCmd() *cobra.Command {
 			}
 
 			if len(cacheRemove) == 0 && len(oldVersions) == 0 {
-				fmt.Println("没有需要清理的内容")
+				terminal().Empty("没有需要清理的内容")
 				return nil
 			}
-			if !yes && !ui.Confirm(fmt.Sprintf("确认清理以上内容（预计释放 %s）？", clean.HumanBytes(total))) {
-				fmt.Println("已取消")
+			if !yes && !ui.Confirm(st.color, fmt.Sprintf("确认清理以上内容（预计释放 %s）？", clean.HumanBytes(total))) {
+				terminal().Empty("已取消")
 				return nil
 			}
 

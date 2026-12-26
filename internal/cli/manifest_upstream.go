@@ -233,7 +233,7 @@ syncMode=script-only（默认）的应用只同步安装脚本等非版本字段
 				}
 			}
 			if len(targets) == 0 {
-				fmt.Println("没有已跟踪上游的清单")
+				terminal().Empty("没有已跟踪上游的清单")
 				return nil
 			}
 
@@ -293,7 +293,7 @@ syncMode=script-only（默认）的应用只同步安装脚本等非版本字段
 				for _, r := range results {
 					rows = append(rows, []string{r.App, r.Status, r.Detail})
 				}
-				ui.Table(os.Stdout, []string{"App", "Status", "Detail"}, rows)
+				terminal().Table("同步结果", []string{"App", "Status", "Detail"}, rows)
 			}
 			if conflicts > 0 {
 				return fail(4, fmt.Errorf("上游同步存在 %d 个冲突，请处理冲突或使用 --force", conflicts))

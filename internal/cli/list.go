@@ -34,7 +34,7 @@ type listRow struct {
 }
 
 func newListCmd() *cobra.Command {
-	var outdated, official bool
+	var outdated, official, noUpdate bool
 	cmd := &cobra.Command{
 		Use:         "list [query]",
 		Short:       "列出已安装软件（--outdated 只显示可更新的）",
@@ -114,6 +114,9 @@ func newListCmd() *cobra.Command {
 					table = append(table, []string{a.Name, a.Version, src, updated, row.Info})
 				}
 			} else {
+				if !noUpdate && !st.jsonOut {
+					refreshBuckets()
+				}
 				statuses, err := st.sc.ListStatuses(scoop.StatusOptions{Offline: true})
 				if err != nil {
 					return fail(5, err)
@@ -153,7 +156,7 @@ func newListCmd() *cobra.Command {
 					if src == "" {
 						src = "-"
 					}
-					table = append(table, []string{s.Name, s.InstalledVersion, src, updated, row.Info})
+					table = append(table, []string{s.Name, s.InstalledVersion + " -> " + s.LatestVersion, src, updated, row.Info})
 				}
 			}
 			if st.jsonOut {
@@ -181,6 +184,7 @@ func newListCmd() *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&noUpdate, "no-update", false, "使用 --outdated 时跳过 bucket 同步")
 	cmd.Flags().BoolVar(&outdated, "outdated", false, "只显示可更新的软件（本地清单判定，跳过远程/UNC 清单）")
 	cmd.Flags().BoolVar(&official, "official", false, "调用官方 scoop list（不支持 --outdated / --json）")
 	return cmd

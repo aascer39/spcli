@@ -13,7 +13,7 @@ import (
 )
 
 func newInfoCmd() *cobra.Command {
-	var official bool
+	var official, noUpdate bool
 	cmd := &cobra.Command{
 		Use:         "info <app|bucket/app>",
 		Short:       "查看应用的安装状态与本地清单信息",
@@ -21,7 +21,7 @@ func newInfoCmd() *cobra.Command {
 		Annotations: map[string]string{"localQuery": "true"},
 		Long: `查看应用的安装状态与本地清单信息。
 
-默认仅读取本地信息，不请求远程清单、下载大小或上游版本：
+文本模式按需同步 bucket，再读取本地清单。--no-update 或 --json 仅查询本地信息。
 - 支持应用名（bucket/app 可显式指定清单来源）；
 - 已安装应用优先按安装元数据中的 bucket 或 url 选择清单，避免把其他
   bucket 的同名清单当作已安装版本的更新依据；
@@ -47,6 +47,9 @@ func newInfoCmd() *cobra.Command {
 				(bucket != "" && !scoop.IsUNCPath(bucket) && validatePrefixAppName(bucket) != nil) {
 				return fail(2, fmt.Errorf("无效的应用名 %q", spec))
 			}
+			if !noUpdate && !st.jsonOut && !scoop.IsUNCPath(spec) {
+				refreshBuckets(bucket)
+			}
 			res := st.sc.Info(spec)
 			if st.jsonOut {
 				return ui.JSON(os.Stdout, res)
@@ -55,6 +58,7 @@ func newInfoCmd() *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&noUpdate, "no-update", false, "只读取本地清单，跳过 bucket 同步")
 	cmd.Flags().BoolVar(&official, "official", false, "显式调用官方 scoop info")
 	return cmd
 }

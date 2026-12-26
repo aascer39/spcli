@@ -96,3 +96,29 @@ func TestVersionAndConfigPathSkipInitialization(t *testing.T) {
 		t.Fatal("config list must still validate the file")
 	}
 }
+
+func TestStyledHelpKeepsSubcommandFlags(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	for _, tc := range []struct {
+		cmd  string
+		want []string
+	}{
+		{"", []string{"常用示例", "search", "install", "--config", "--json"}},
+		{"search", []string{"--bucket", "--no-update", "--official", "--json"}},
+		{"install", []string{"--verify", "--no-update", "--config"}},
+	} {
+		args := []string{"--help"}
+		if tc.cmd != "" {
+			args = append([]string{tc.cmd}, args...)
+		}
+		out, stderr, code := runCLI(t, args...)
+		if code != 0 || stderr != "" || strings.Contains(out, "\x1b") {
+			t.Fatalf("%v: %d %q %q", args, code, out, stderr)
+		}
+		for _, want := range tc.want {
+			if !strings.Contains(out, want) {
+				t.Errorf("%v missing %q: %s", args, want, out)
+			}
+		}
+	}
+}

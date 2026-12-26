@@ -38,8 +38,8 @@ func newStatusCmd() *cobra.Command {
 		Annotations: map[string]string{"localQuery": "true"},
 		Long: `查看可更新的软件。
 
-默认并行检查 Scoop 和 Git bucket。确认过期且所有检查成功时，自动执行一次
-scoop update，再用最新清单列出可更新的软件。不会自动升级已安装的软件。
+默认并行检查 Scoop 和 Git bucket，发现更新后自动同步，再按新清单列出可更新的软件。
+部分仓库检查失败时，只快进工作区干净、已确认落后的 bucket。已安装的软件需显式升级。
 普通目录 bucket 只读取本地清单。无需更新时，Go 直接计算状态，不启动 Scoop。
 --json 默认也执行 git fetch，只报告过期标志，不自动更新。
 
@@ -64,7 +64,8 @@ scoop update，再用最新清单列出可更新的软件。不会自动升级�
 				return nil
 			}
 
-			var scoopOutdated, bucketOutdated bool
+			var scoopOutdated bool
+			var pending []bucketUpdate
 			var remoteErrors []string
 			remoteChecked := false
 			remoteErr := ""
@@ -73,21 +74,27 @@ scoop update，再用最新清单列出可更新的软件。不会自动升级�
 					remoteErr = "未找到 git，无法检查远程更新"
 				} else {
 					remoteChecked = true
-					scoopOutdated, bucketOutdated, remoteErrors = checkRemoteUpdates()
+					scoopOutdated, pending, remoteErrors = checkRemoteUpdates()
 					remoteErr = strings.Join(remoteErrors, "\n")
 				}
 			}
 
+			bucketOutdated := len(pending) > 0
 			updated := false
-			if !st.jsonOut && remoteChecked && len(remoteErrors) == 0 && (scoopOutdated || bucketOutdated) {
-				fmt.Println("检测到 Scoop / bucket 有更新，自动执行 scoop update...")
-				updater := *st.runner
-				updater.Env = []string{"SCOOP=" + st.sc.Root}
-				if err := updater.Stream("scoop", "update"); err != nil {
-					fmt.Fprintf(os.Stderr, "%s 自动 scoop update 失败：%v\n", ui.Yellow(st.color, "WARN"), err)
+			if !st.jsonOut && (scoopOutdated || bucketOutdated) {
+				if len(remoteErrors) == 0 {
+					terminal().Step("检测到 Scoop / bucket 有更新，自动执行 scoop update...")
+					if err := syncScoopManifests(); err != nil {
+						fmt.Fprintf(os.Stderr, "%s 自动 scoop update 失败：%v\n", ui.Yellow(st.color, "WARN"), err)
+					} else {
+						updated = true
+						scoopOutdated, bucketOutdated = false, false
+					}
 				} else {
-					updated = true
-					scoopOutdated, bucketOutdated = false, false
+					// Avoid touching unchecked repositories when only some fetches succeeded.
+					failures := syncPendingBuckets(pending, os.Stdout)
+					bucketOutdated = len(failures) > 0
+					remoteErrors = append(remoteErrors, failures...)
 				}
 			}
 
@@ -231,7 +238,87 @@ func printLocalStatus(statuses []scoop.AppStatus, suppressOK bool) {
 	}
 }
 
+// Refresh only bucket manifests, reusing each fetch for the fast-forward.
+// Diagnostics go to stderr so the command's own output stays usable.
+func refreshBuckets(only ...string) {
+	if scoop.IsUNCPath(st.sc.Root) {
+		return
+	}
+	if _, ok := st.runner.LookPath("git"); !ok {
+		return
+	}
+	_, pending, warnings := inspectUpdates(false, only)
+	warnings = append(warnings, syncPendingBuckets(pending, os.Stderr)...)
+	for _, msg := range warnings {
+		fmt.Fprintf(os.Stderr, "%s %s\n", ui.Yellow(st.color, "WARN"), msg)
+	}
+}
+
+func syncPendingBuckets(pending []bucketUpdate, out *os.File) []string {
+	var failures []string
+	for _, bucket := range pending {
+		if err := bucket.fastForward(); err != nil {
+			failures = append(failures, err.Error())
+			continue
+		}
+		fmt.Fprintf(out, "%s bucket %s 已更新。\n", ui.Green(st.color, "✓"), bucket.name)
+	}
+	return failures
+}
+
+// Keep search → info → install responsive. Only reuse a recent fetch when
+// the current branch and its origin ref both match the fetched commit.
+func recentlySynced(dir string) bool {
+	gitDir := filepath.Join(dir, ".git")
+	fetch := filepath.Join(gitDir, "FETCH_HEAD")
+	stat, err := os.Stat(fetch)
+	if err != nil || stat.Size() > 64<<10 {
+		return false
+	}
+	if age := time.Since(stat.ModTime()); age < 0 || age > time.Minute {
+		return false
+	}
+	head, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
+	if err != nil {
+		return false
+	}
+	branch, ok := strings.CutPrefix(strings.TrimSpace(string(head)), "ref: refs/heads/")
+	if !ok || branch == "" {
+		return false
+	}
+	sha := scoop.GitRefSHA(gitDir, "refs/heads/"+branch)
+	if sha == "" || scoop.GitRefSHA(gitDir, "refs/remotes/origin/"+branch) != sha {
+		return false
+	}
+	data, err := os.ReadFile(fetch)
+	return err == nil && strings.HasPrefix(string(data), sha+"\t")
+}
+
+type bucketUpdate struct {
+	name   string
+	branch string
+}
+
+// Reuse the remote ref fetched by inspectRepo. Never stash local changes or
+// create a merge commit if the bucket has diverged from its remote.
+func (b bucketUpdate) fastForward() error {
+	dir := st.sc.BucketDir(b.name)
+	branch, err := currentBranch(dir)
+	if err != nil || branch != b.branch {
+		return fmt.Errorf("bucket %s 分支已变化，跳过同步", b.name)
+	}
+	out, err := statusGit(dir, "status", "--porcelain", "--untracked-files=normal")
+	if err != nil || strings.TrimSpace(out) != "" {
+		return fmt.Errorf("bucket %s 有本地改动或无法读取工作区，跳过同步", b.name)
+	}
+	if _, err := statusGit(dir, "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", "refs/remotes/origin/"+branch); err != nil {
+		return fmt.Errorf("bucket %s 无法快进，请检查本地提交和分支状态", b.name)
+	}
+	return nil
+}
+
 type repoCheck struct {
+	branch      string
 	needsUpdate bool
 	errMsg      string
 }
@@ -384,22 +471,45 @@ func formatRepoError(repo, operation, category string) string {
 // checkRemoteUpdates fetches the Scoop repo and every local bucket in parallel
 // and reports whether any of them has commits behind origin. Errors are
 // collected in deterministic repo order (Scoop, then sorted buckets).
-func checkRemoteUpdates() (scoopOutdated, bucketOutdated bool, errs []string) {
-	names := []string{"Scoop"}
-	dirs := []string{filepath.Join(st.sc.AppsDir(), "scoop", "current")}
+func checkRemoteUpdates() (scoopOutdated bool, pending []bucketUpdate, errs []string) {
+	return inspectUpdates(true, nil)
+}
+
+// Filter registered names before constructing paths. User input never becomes
+// a Git working directory, even when a query contains path separators.
+func inspectUpdates(includeScoop bool, only []string) (scoopOutdated bool, pending []bucketUpdate, errs []string) {
 	buckets, err := st.sc.BucketNamesChecked()
 	if err != nil {
 		errs = append(errs, formatRepoError("buckets", "check", repoAccessCategory))
 	}
-	for _, b := range buckets {
-		names = append(names, "bucket "+b)
-		dirs = append(dirs, st.sc.BucketDir(b))
+	type target struct {
+		name, dir, bucket string
 	}
-	results := make([]repoCheck, len(dirs))
+	var repos []target
+	if includeScoop {
+		repos = append(repos, target{name: "Scoop", dir: filepath.Join(st.sc.AppsDir(), "scoop", "current")})
+	}
+	selected := make(map[string]bool, len(only))
+	for _, name := range only {
+		if name != "" {
+			selected[strings.ToLower(name)] = true
+		}
+	}
+	for _, b := range buckets {
+		if len(selected) > 0 && !selected[strings.ToLower(b)] {
+			continue
+		}
+		dir := st.sc.BucketDir(b)
+		repos = append(repos, target{name: "bucket " + b, dir: dir, bucket: b})
+	}
+	results := make([]repoCheck, len(repos))
 	var wg sync.WaitGroup
-	for i := range dirs {
+	for i, repo := range repos {
 		wg.Go(func() {
-			results[i] = inspectRepo(names[i], dirs[i])
+			if !includeScoop && recentlySynced(repo.dir) {
+				return
+			}
+			results[i] = inspectRepo(repo.name, repo.dir)
 		})
 	}
 	wg.Wait()
@@ -408,14 +518,14 @@ func checkRemoteUpdates() (scoopOutdated, bucketOutdated bool, errs []string) {
 			errs = append(errs, r.errMsg)
 		}
 		if r.needsUpdate {
-			if i == 0 {
+			if repos[i].bucket == "" {
 				scoopOutdated = true
 			} else {
-				bucketOutdated = true
+				pending = append(pending, bucketUpdate{name: repos[i].bucket, branch: r.branch})
 			}
 		}
 	}
-	return scoopOutdated, bucketOutdated, errs
+	return scoopOutdated, pending, errs
 }
 
 // inspectRepo mirrors Scoop's Test-UpdateStatus: fetch origin, then compare
@@ -489,6 +599,7 @@ func inspectRepo(repo, dir string) repoCheck {
 	}
 	// RunDir combines stdout and stderr, so warnings may be present. Only a
 	// valid full commit hash means origin has a commit that HEAD lacks.
+	res.branch = branch
 	res.needsUpdate = firstCommitHash(commits) != ""
 	return res
 }
@@ -532,7 +643,7 @@ func printRemoteUpdateSummary(scoopOutdated, bucketOutdated, networkFailure, upd
 		fmt.Printf("%s Scoop 与 bucket 已更新。\n", ui.Green(c, "✓"))
 	case scoopOutdated:
 		fmt.Printf("%s Scoop out of date. Run 'scoop update' to get the latest changes.\n", ui.Yellow(c, "WARN"))
-	case bucketOutdated:
+	case bucketOutdated && !networkFailure:
 		fmt.Printf("%s Scoop bucket(s) out of date. Run 'scoop update' to get the latest changes.\n", ui.Yellow(c, "WARN"))
 	case !networkFailure:
 		if ui.IsTerminal(os.Stdout) {

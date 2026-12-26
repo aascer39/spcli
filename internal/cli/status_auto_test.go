@@ -500,3 +500,84 @@ func TestStatusLongSListOutdatedAndInfo(t *testing.T) {
 func sameDir(a, b string) bool {
 	return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
 }
+
+func TestStatusPartialFetchUpdatesOnlyCleanBuckets(t *testing.T) {
+	root := t.TempDir()
+	cfg := setupCLIEnv(t, root)
+	logPath := installFakeTools(t)
+	old, next := strings.Repeat("1", 40), strings.Repeat("2", 40)
+	writeStatusRepo(t, filepath.Join(root, "apps", "scoop", "current"), "ref: refs/heads/main", "main", old, old)
+	for _, name := range []string{"private", "main", "dirty", "diverged"} {
+		writeStatusRepo(t, filepath.Join(root, "buckets", name), "ref: refs/heads/main", "main", old, next)
+	}
+	writeStatusApp(t, root, "app", "1.0", "2.0", "main")
+	var merges []string
+	stubStatusGit(t, func(dir string, args ...string) (string, error) {
+		name := filepath.Base(dir)
+		switch args[0] {
+		case "fetch":
+			if name == "private" {
+				return "fatal: Authentication failed", errors.New("exit status 128")
+			}
+			return "", nil
+		case "log":
+			return next, nil
+		case "status":
+			if name == "dirty" {
+				return " M bucket/app.json", nil
+			}
+			return "", nil
+		case "merge":
+			merges = append(merges, name)
+			if name == "diverged" {
+				return "secret path", errors.New("exit status 128")
+			}
+			if name != "main" || strings.Join(args, " ") != "merge --ff-only --no-autostash --no-overwrite-ignore refs/remotes/origin/main" {
+				return "", errors.New("unexpected merge")
+			}
+			return "", os.WriteFile(filepath.Join(dir, "bucket", "app.json"), []byte(`{"version":"3.0"}`), 0600)
+		}
+		return "", errors.New("unexpected git command")
+	})
+
+	out, stderr, code := runCLI(t, "--config", cfg, "status", "--json")
+	if code != 0 || !strings.Contains(out, "2.0") || len(merges) > 0 {
+		t.Fatalf("json code=%d stdout=%s stderr=%s merges=%v", code, out, stderr, merges)
+	}
+	out, stderr, code = runCLI(t, "--config", cfg, "status")
+	if code != 0 || !strings.Contains(out, "3.0") || strings.Contains(out, "2.0") ||
+		!strings.Contains(out, "bucket main 已更新") || strings.Contains(out, "Everything is ok") {
+		t.Fatalf("status code=%d stdout=%s stderr=%s", code, out, stderr)
+	}
+	if strings.Join(merges, ",") != "diverged,main" || len(readFakeCalls(t, logPath)) != 0 {
+		t.Fatalf("unexpected syncs: %v, tools=%v", merges, readFakeCalls(t, logPath))
+	}
+	for _, want := range []string{"bucket private", "bucket dirty", "bucket diverged"} {
+		if !strings.Contains(stderr, want) || strings.Contains(stderr, "secret path") {
+			t.Fatalf("expected safe diagnostic for %s, got %s", want, stderr)
+		}
+	}
+}
+
+func TestUpdateShowsFreshStatusWithoutSecondFetch(t *testing.T) {
+	root := t.TempDir()
+	cfg := setupCLIEnv(t, root)
+	logPath := installFakeTools(t)
+	t.Setenv("SCOOP", t.TempDir())
+	t.Setenv("SPCLI_FAKE_EXPECT_ROOT", root)
+	t.Setenv("SPCLI_FAKE_UPDATE_ROOT", root)
+	writeStatusApp(t, root, "app", "1.0", "2.0", "main")
+	out, stderr, code := runCLI(t, "--config", cfg, "update")
+	if code != 0 || !strings.Contains(out, "3.0") || strings.Contains(out, "2.0") {
+		t.Fatalf("update code=%d stdout=%s stderr=%s", code, out, stderr)
+	}
+	var updates []string
+	for _, call := range readFakeCalls(t, logPath) {
+		if strings.HasPrefix(call, "git ") || strings.HasPrefix(call, "scoop update") || strings.HasPrefix(call, "scoop status") {
+			updates = append(updates, call)
+		}
+	}
+	if strings.Join(updates, ",") != "scoop update" {
+		t.Fatalf("unexpected update calls: %v", updates)
+	}
+}

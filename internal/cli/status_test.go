@@ -83,9 +83,9 @@ func TestStatusFetchRetriesTransientOnceAndRecovers(t *testing.T) {
 		return "", nil
 	})
 
-	scoopOutdated, bucketOutdated, errs := checkRemoteUpdates()
-	if scoopOutdated || bucketOutdated || len(errs) != 0 {
-		t.Fatalf("recovered fetch = outdated(%v,%v) errs=%v", scoopOutdated, bucketOutdated, errs)
+	scoopOutdated, pending, errs := checkRemoteUpdates()
+	if scoopOutdated || len(pending) != 0 || len(errs) != 0 {
+		t.Fatalf("recovered fetch = outdated(%v,%v) errs=%v", scoopOutdated, pending, errs)
 	}
 	if fetchCalls != 2 {
 		t.Fatalf("fetch calls = %d, want 2", fetchCalls)
@@ -200,9 +200,9 @@ func TestStatusFetchFailureClassification(t *testing.T) {
 				return tc.output, errors.New("exit status 128")
 			})
 
-			scoopOutdated, bucketOutdated, errs := checkRemoteUpdates()
-			if scoopOutdated || bucketOutdated {
-				t.Fatalf("failed fetch reported outdated(%v,%v)", scoopOutdated, bucketOutdated)
+			scoopOutdated, pending, errs := checkRemoteUpdates()
+			if scoopOutdated || len(pending) != 0 {
+				t.Fatalf("failed fetch reported outdated(%v,%v)", scoopOutdated, pending)
 			}
 			if len(errs) != 1 {
 				t.Fatalf("errs=%v, want one error", errs)

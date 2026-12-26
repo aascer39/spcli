@@ -9,6 +9,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/aascer39/spcli/internal/execx"
+	"github.com/aascer39/spcli/internal/scoop"
 	"github.com/aascer39/spcli/internal/ui"
 )
 
@@ -27,6 +28,26 @@ func isRemoteOrPath(arg string) bool {
 	return false
 }
 
+// A bare name can resolve to any registered bucket. A batch of explicit
+// bucket/app specs only needs those buckets, regardless of duplicate names.
+func refreshForTargets(args []string) {
+	var names []string
+	for _, arg := range args {
+		if isRemoteOrPath(arg) {
+			continue
+		}
+		name, _ := scoop.SplitAppSpec(arg)
+		if name == "" {
+			refreshBuckets()
+			return
+		}
+		names = append(names, name)
+	}
+	if len(names) > 0 {
+		refreshBuckets(names...)
+	}
+}
+
 func newInstallCmd() *cobra.Command {
 	var global, noUpdate, verify bool
 	cmd := &cobra.Command{
@@ -41,35 +62,29 @@ func newInstallCmd() *cobra.Command {
 			personal := st.cfg.Bucket.Name
 			var targets []string
 			var appNames []string
-			needSync := false
+			if !noUpdate {
+				refreshForTargets(args)
+			}
 
 			for _, arg := range args {
 				switch {
 				case isRemoteOrPath(arg):
 					targets = append(targets, arg)
-				case strings.Contains(arg, "/"):
+				case strings.ContainsAny(arg, `/\`):
 					targets = append(targets, arg)
-					if strings.HasPrefix(arg, personal+"/") {
-						needSync = true
+					if _, app := scoop.SplitAppSpec(arg); app != "" {
+						appNames = append(appNames, app)
 					}
 				default:
 					if st.cfg.Bucket.PreferPersonal && personal != "" {
 						if _, ok := st.sc.ManifestPath(personal, arg); ok {
 							targets = append(targets, personal+"/"+arg)
-							needSync = true
 							appNames = append(appNames, arg)
 							continue
 						}
 					}
 					targets = append(targets, arg)
 					appNames = append(appNames, arg)
-				}
-			}
-
-			if needSync && !noUpdate {
-				fmt.Println("先同步 bucket 清单...")
-				if err := st.runner.Stream("scoop", "update"); err != nil {
-					return fail(3, fmt.Errorf("scoop update 失败: %w", err))
 				}
 			}
 
@@ -96,17 +111,17 @@ func newInstallCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVarP(&global, "global", "g", false, "全局安装")
-	cmd.Flags().BoolVar(&noUpdate, "no-update", false, "安装前不执行 scoop update")
+	cmd.Flags().BoolVar(&noUpdate, "no-update", false, "跳过安装前的 bucket 同步")
 	cmd.Flags().BoolVar(&verify, "verify", false, "安装后检查 shim 是否生成")
 	return cmd
 }
 
 func newSearchCmd() *cobra.Command {
 	var bucket string
-	var official bool
+	var official, noUpdate bool
 	cmd := &cobra.Command{
 		Use:         "search <keyword>",
-		Short:       "在本地 bucket 清单中搜索软件",
+		Short:       "按需同步 bucket 并搜索软件",
 		Args:        cobra.ExactArgs(1),
 		Annotations: map[string]string{"localQuery": "true"},
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -121,6 +136,9 @@ func newSearchCmd() *cobra.Command {
 					return fail(execx.ExitCode(err), fmt.Errorf("scoop search 失败"))
 				}
 				return nil
+			}
+			if !noUpdate && !st.jsonOut {
+				refreshBuckets(bucket)
 			}
 			results := st.sc.Search(args[0], bucket)
 			if st.jsonOut {
@@ -149,40 +167,60 @@ func newSearchCmd() *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&noUpdate, "no-update", false, "跳过自动同步 bucket 清单")
 	cmd.Flags().StringVar(&bucket, "bucket", "", "只搜索指定 bucket")
 	cmd.Flags().BoolVar(&official, "official", false, "调用官方 scoop search（不支持 --bucket / --json；默认使用本地 Go 搜索）")
 	return cmd
 }
 
+// A manifest refresh must target the installation the native query reads.
+func syncScoopManifests() error {
+	runner := *st.runner
+	runner.Env = append(runner.Env, "SCOOP="+st.sc.Root)
+	return runner.Stream("scoop", "update")
+}
+
 func newUpdateCmd() *cobra.Command {
-	var all bool
+	var all, noUpdate bool
 	cmd := &cobra.Command{
 		Use:   "update [app...]",
 		Short: "更新 Scoop / bucket / 软件",
 		Long: `更新命令：
-  scoop-sp update            更新 Scoop 本身与所有 bucket 清单
+  scoop-sp update            同步 Scoop 和 bucket 后显示本地软件状态
   scoop-sp update --all      更新所有已安装软件
   scoop-sp update nu uv      更新指定软件
 
 如果个人 bucket（本地仓库或 Scoop bucket 目录）中的 scoop-sp 版本比当前新，
 更新完成后会自动执行 scoop-sp 自我更新；失败只打印警告。`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			var scoopArgs []string
-			switch {
-			case len(args) > 0:
-				scoopArgs = append([]string{"update"}, args...)
-			case all:
-				scoopArgs = []string{"update", "*"}
-			default:
-				scoopArgs = []string{"update"}
+			if all && len(args) == 0 {
+				args = []string{"*"}
 			}
-			if err := st.runner.Stream("scoop", scoopArgs...); err != nil {
+			var err error
+			if len(args) == 0 {
+				err = syncScoopManifests()
+			} else {
+				if !noUpdate {
+					refreshForTargets(args)
+				}
+				err = st.runner.Stream("scoop", append([]string{"update"}, args...)...)
+			}
+			if err != nil {
 				return fail(execx.ExitCode(err), fmt.Errorf("scoop update 失败"))
+			}
+			if len(args) == 0 && !st.jsonOut {
+				statuses, err := st.sc.LocalStatusesWithOptions(scoop.StatusOptions{Offline: true})
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "%s 清单已同步，读取软件状态失败：%v\n", ui.Yellow(st.color, "WARN"), err)
+				} else {
+					printLocalStatus(statuses, false)
+				}
 			}
 			maybeAutoSelfUpdate()
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&noUpdate, "no-update", false, "跳过自动同步 bucket 清单")
 	cmd.Flags().BoolVar(&all, "all", false, "更新所有已安装软件")
 	return cmd
 }

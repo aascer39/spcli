@@ -48,7 +48,9 @@ func newSelfUpdateCmd() *cobra.Command {
   scoop-sp self-update --yes     跳过确认直接更新
 
 更新包按当前架构选择 scoop-sp_<version>_windows_<arch>.zip，并用同版本的
-checksums 文件校验 SHA256 后替换当前 exe。仅支持 Windows。`,
+checksums 文件校验 SHA256 后替换当前 exe。仅支持 Windows。
+通过 Scoop 安装时，会创建新版本目录并切换 current 链接，同时更新版本记录，
+无需再运行 scoop update scoop-sp。`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runSelfUpdate(check, yes)
@@ -143,7 +145,8 @@ func runSelfUpdate(check, yes bool) error {
 	if err != nil {
 		return fail(5, fmt.Errorf("读取校验文件失败: %w", err))
 	}
-	want, ok := selfupdate.ParseChecksums(string(sumsData))[zipName]
+	checksums := selfupdate.ParseChecksums(string(sumsData))
+	want, ok := checksums[zipName]
 	if !ok {
 		return fail(5, fmt.Errorf("校验文件 %s 中没有 %s 的 SHA256", sumsName, zipName))
 	}
@@ -156,19 +159,30 @@ func runSelfUpdate(check, yes bool) error {
 		return fail(5, fmt.Errorf("%s SHA256 校验失败: 期望 %s，实际 %s", zipName, want, got))
 	}
 
-	newExe, err := selfupdate.ExtractExecutable(zipPath, "scoop-sp.exe", filepath.Dir(exe))
-	if err != nil {
-		return fail(5, err)
-	}
-	leftover, err := selfupdate.ReplaceExecutable(exe, newExe)
-	if err != nil {
-		_ = os.Remove(newExe)
-		return fail(5, err)
+	var leftover string
+	scoopSynced := false
+	if _, currentDir, _, ok := selfupdate.ScoopInstall(exe); ok {
+		if err := selfupdate.SyncScoopInstall(currentDir, latest, zipPath, checksums, selfUpdateGOARCH); err != nil {
+			return fail(5, fmt.Errorf("同步 Scoop 安装失败: %w", err))
+		}
+		scoopSynced = true
+	} else {
+		newExe, err := selfupdate.ExtractExecutable(zipPath, "scoop-sp.exe", filepath.Dir(exe))
+		if err != nil {
+			return fail(5, err)
+		}
+		leftover, err = selfupdate.ReplaceExecutable(exe, newExe)
+		if err != nil {
+			_ = os.Remove(newExe)
+			return fail(5, err)
+		}
 	}
 
 	result.Updated = true
 	var notes []string
-	if looksLikeScoopInstall(exe) {
+	if scoopSynced {
+		notes = append(notes, fmt.Sprintf("已通过 Scoop 安装布局更新并同步版本记录为 %s。", latest))
+	} else if looksLikeScoopInstall(exe) {
 		notes = append(notes, "检测到通过 Scoop 安装，可稍后运行 scoop update scoop-sp 同步版本记录。")
 	}
 	if leftover != "" {

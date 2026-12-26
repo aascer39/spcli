@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/aascer39/spcli/internal/github"
+	"github.com/aascer39/spcli/internal/selfupdate"
 )
 
 type selfUpdateServer struct {
@@ -515,5 +516,78 @@ func TestSelfUpdateScoopInstallNoteAndStaleOld(t *testing.T) {
 	}
 	if _, err := os.Stat(exePath + ".old"); !os.IsNotExist(err) {
 		t.Errorf("stale .old not cleaned: %v", err)
+	}
+}
+
+func TestSelfUpdateScoopInstallSyncsVersionRecord(t *testing.T) {
+	installFakeTools(t)
+	root := t.TempDir()
+	cfg := setupCLIEnv(t, root)
+	appRoot := filepath.Join(root, "apps", "scoop-sp")
+	oldDir := filepath.Join(appRoot, "0.1.9")
+	writeCLIFile(t, filepath.Join(oldDir, "scoop-sp.exe"), "MZold")
+	writeCLIFile(t, filepath.Join(oldDir, "LICENSE"), "old-license")
+	writeCLIFile(t, filepath.Join(oldDir, "scoop-install.json"), `{"architecture":"64bit","bucket":"aascer"}`)
+	writeCLIFile(t, filepath.Join(oldDir, "scoop-manifest.json"), `{"version":"0.1.9","architecture":{"64bit":{"url":"https://example.invalid/v0.1.9/scoop-sp_0.1.9_windows_amd64.zip","hash":"old64"}},"bin":["scoop-sp.exe",["scoop-sp.exe","sp"]]}`)
+	currentDir := filepath.Join(appRoot, "current")
+	if err := selfupdate.LinkCurrent(currentDir, oldDir); err != nil {
+		t.Fatalf("create current link: %v", err)
+	}
+	exePath := filepath.Join(currentDir, "scoop-sp.exe")
+	srv := newSelfUpdateServer(t, "v0.1.10", "amd64", "MZnew-binary")
+	useSelfUpdateEnv(t, srv.server.URL, exePath, "windows", "amd64", "0.1.9")
+
+	stdout, stderr, code := runCLI(t, "--config", cfg, "self-update", "--yes", "--json")
+	if code != 0 {
+		t.Fatalf("code = %d, stdout=%s stderr=%s", code, stdout, stderr)
+	}
+	var payload selfUpdateResult
+	if err := json.Unmarshal([]byte(stdout), &payload); err != nil {
+		t.Fatalf("stdout is not valid JSON: %v\n%s", err, stdout)
+	}
+	if !payload.Updated || !strings.Contains(payload.Note, "同步版本记录为 0.1.10") {
+		t.Errorf("payload = %+v", payload)
+	}
+	if strings.Contains(payload.Note, "scoop update scoop-sp") {
+		t.Errorf("note still asks for manual scoop update: %q", payload.Note)
+	}
+	newDir := filepath.Join(appRoot, "0.1.10")
+	if got := readExe(t, filepath.Join(newDir, "scoop-sp.exe")); got != "MZnew-binary" {
+		t.Errorf("new version exe = %q", got)
+	}
+	if got := readExe(t, exePath); got != "MZnew-binary" {
+		t.Errorf("current link exe = %q", got)
+	}
+	if got := readExe(t, filepath.Join(oldDir, "scoop-sp.exe")); got != "MZold" {
+		t.Errorf("old version exe changed: %q", got)
+	}
+	if got := readExe(t, filepath.Join(newDir, "LICENSE")); got != "MIT" {
+		t.Errorf("license = %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(newDir, "scoop-sp.exe.old")); !os.IsNotExist(err) {
+		t.Errorf("unexpected .old file: %v", err)
+	}
+	var manifest struct {
+		Version      string `json:"version"`
+		Architecture map[string]struct {
+			URL  string `json:"url"`
+			Hash string `json:"hash"`
+		} `json:"architecture"`
+	}
+	manifestData, err := os.ReadFile(filepath.Join(newDir, "scoop-manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(manifestData, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	wantHash := selfupdate.ParseChecksums(srv.sums)[srv.zipName]
+	if manifest.Version != "0.1.10" || manifest.Architecture["64bit"].Hash != wantHash ||
+		!strings.Contains(manifest.Architecture["64bit"].URL, "v0.1.10/scoop-sp_0.1.10_windows_amd64.zip") {
+		t.Errorf("manifest = %+v", manifest)
+	}
+	info, err := os.ReadFile(filepath.Join(newDir, "scoop-install.json"))
+	if err != nil || !strings.Contains(string(info), `"bucket":"aascer"`) {
+		t.Errorf("install info = %q, err=%v", info, err)
 	}
 }

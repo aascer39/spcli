@@ -2,6 +2,7 @@ package selfupdate
 
 import (
 	"archive/zip"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -177,5 +178,51 @@ func TestReplaceExecutableMissingTarget(t *testing.T) {
 	}
 	if _, err := ReplaceExecutable(filepath.Join(dir, "missing.exe"), newExe); err == nil {
 		t.Error("expected error for missing target")
+	}
+}
+
+func TestUpdateScoopManifest(t *testing.T) {
+	data := `{
+    "version": "0.1.10",
+    "architecture": {
+        "64bit": {"url": "https://example.invalid/v0.1.10/scoop-sp_0.1.10_windows_amd64.zip", "hash": "old64"},
+        "32bit": {"url": "https://example.invalid/v0.1.10/scoop-sp_0.1.10_windows_386.zip", "hash": "old32"},
+        "arm64": {"url": "https://example.invalid/v0.1.10/scoop-sp_0.1.10_windows_arm64.zip", "hash": "oldarm"}
+    },
+    "bin": ["scoop-sp.exe", ["scoop-sp.exe", "sp"]]
+}`
+	want64, wantArm := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	out, err := updateScoopManifest([]byte(data), "0.1.11", map[string]string{
+		"scoop-sp_0.1.11_windows_amd64.zip": want64,
+		"scoop-sp_0.1.11_windows_arm64.zip": wantArm,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Version      string `json:"version"`
+		Architecture map[string]struct {
+			URL  string `json:"url"`
+			Hash string `json:"hash"`
+		} `json:"architecture"`
+		Bin []any `json:"bin"`
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Version != "0.1.11" || got.Architecture["64bit"].Hash != want64 || got.Architecture["arm64"].Hash != wantArm {
+		t.Errorf("manifest = %s", out)
+	}
+	if got.Architecture["32bit"].Hash != "old32" {
+		t.Errorf("unknown architecture hash changed: %s", out)
+	}
+	if !strings.Contains(got.Architecture["64bit"].URL, "v0.1.11/scoop-sp_0.1.11_windows_amd64.zip") {
+		t.Errorf("url not updated: %s", out)
+	}
+	if len(got.Bin) != 2 {
+		t.Errorf("bin lost: %s", out)
+	}
+	if _, err := updateScoopManifest([]byte("not-json"), "0.1.11", nil); err == nil {
+		t.Error("expected error for invalid manifest")
 	}
 }

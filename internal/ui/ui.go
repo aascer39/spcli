@@ -51,6 +51,9 @@ func Confirm(question string) bool {
 
 // ColorEnabled decides whether ANSI colors should be used.
 func ColorEnabled(mode string) bool {
+	if os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" {
+		return false
+	}
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "never", "false", "off":
 		return false
@@ -71,3 +74,6 @@ func Green(enabled bool, s string) string  { return color(enabled, "32", s) }
 func Red(enabled bool, s string) string    { return color(enabled, "31", s) }
 func Yellow(enabled bool, s string) string { return color(enabled, "33", s) }
 func Cyan(enabled bool, s string) string   { return color(enabled, "36", s) }
+
+func Bold(enabled bool, s string) string { return color(enabled, "1", s) }
+func Dim(enabled bool, s string) string  { return color(enabled, "2", s) }

@@ -166,7 +166,7 @@ func TestInspectZip(t *testing.T) {
 	}), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	extractDir, bin, err := inspectZip(p1, "demo", "demo", "demo-1.2.3-windows-amd64.zip")
+	extractDir, bin, err := inspectArchive(p1, "demo", "demo", "demo-1.2.3-windows-amd64.zip")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,7 +181,7 @@ func TestInspectZip(t *testing.T) {
 	}), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	extractDir, bin, err = inspectZip(p2, "demo", "demo", "demo-1.2.3-windows-amd64.zip")
+	extractDir, bin, err = inspectArchive(p2, "demo", "demo", "demo-1.2.3-windows-amd64.zip")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +193,7 @@ func TestInspectZip(t *testing.T) {
 	if err := os.WriteFile(p3, makeZip(t, map[string]string{"README.md": "x"}), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := inspectZip(p3, "demo", "demo", "demo.zip"); !errors.Is(err, ErrUnsupported) {
+	if _, _, err := inspectArchive(p3, "demo", "demo", "demo.zip"); !errors.Is(err, ErrUnsupported) {
 		t.Fatalf("expected ErrUnsupported, got %v", err)
 	}
 }
@@ -207,7 +207,7 @@ func TestInspectZipPrefersAssetNamedExe(t *testing.T) {
 	}), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	extractDir, bin, err := inspectZip(p, "neovim", "neovim", "nvim-win64.zip")
+	extractDir, bin, err := inspectArchive(p, "neovim", "neovim", "nvim-win64.zip")
 	if err != nil {
 		t.Fatal(err)
 	}

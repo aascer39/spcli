@@ -45,8 +45,9 @@ func newConfigCmd() *cobra.Command {
 	initCmd.Flags().BoolVar(&force, "force", false, "覆盖已有配置文件")
 
 	pathCmd := &cobra.Command{
-		Use:   "path",
-		Short: "显示配置文件路径",
+		Use:         "path",
+		Annotations: map[string]string{"skipInit": "true"},
+		Short:       "显示配置文件路径",
 		Run: func(cmd *cobra.Command, args []string) {
 			fmt.Println(configFilePath())
 		},

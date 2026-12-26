@@ -56,6 +56,8 @@ go vet ./...
 go test ./...
 ```
 
+`version` 和 `config path` 直接输出版本或配置路径，配置文件损坏时也可以使用。运行 `bucket list --verbose` 可在标准错误中查看并行查询的总耗时，以及每个 bucket 的清单统计和元数据读取耗时。可配合 `--json` 使用。
+
 ## 配置
 
 配置文件默认位于 `%APPDATA%\scoop-sp\config.toml`（若旧版 `%APPDATA%\spcli\config.toml` 存在且新路径不存在会自动沿用），可用 `--config` 或环境变量 `SCOOP_SP_CONFIG` 指定。
@@ -223,14 +225,16 @@ scoop-sp manifest sync --all --no-push          # 只提交本地，不推送
 1. 加锁并拉取本地 bucket 仓库（工作区不干净会中止）。
 2. 读取或生成清单：
    - 本地文件 / URL / `--from-bucket` 复制；
-   - `--github owner/repo`：读取最新 Release，自动选择 Windows `.zip` / `.exe` 资产，识别 `64bit` / `32bit` / `arm64`、`extract_dir` 与主程序 `bin`，并计算 SHA256。
+   - `--github owner/repo`：读取最新 Release，自动选择 Windows 便携式 EXE 或 ZIP、7z、tar.gz、tgz 压缩包，识别 `64bit` / `32bit` / `arm64`、`extract_dir` 与主程序 `bin`，并计算 SHA256。
 3. 写入 `bucket/<name>.json`，做结构校验与 Scoop `schema.json` 校验。
 4. 运行 `pwsh .\bin\checkver.ps1 -App <name> -Update` 补全最新版本、下载地址与哈希。
 5. 更新 README 中 `<!-- apps:start -->` 与 `<!-- apps:end -->` 之间的软件表。
 6. 可选 `--verify` 本地试装。
 7. `git add`、`git commit -m "feat(bucket): add <name>"`、推送到配置的分支；推送后执行 `scoop update` 同步本机 bucket。
 
-`--github` 生成的清单会带 `checkver: "github"` 与按架构的 `autoupdate`（URL、含版本号的 `extract_dir` / `bin` 会替换为 `$version`），后续可由 Excavator 自动维护；如果 tag 带自定义前缀（例如 `jq-1.8.2`），会自动生成带 `regex` 的 checkver 对象。目前自动生成支持 `.zip` 和 `.exe`；安装器型 `.exe`（Setup/Installer）会被跳过，遇到 `.msi`、`.7z` 或压缩包内没有 `.exe` 时会报错并提示手动编写清单。
+`--github` 生成的清单会带 `checkver: "github"` 与按架构的 `autoupdate`（URL、含版本号的 `extract_dir` / `bin` 会替换为 `$version`），后续可由 Excavator 自动维护；如果 tag 带自定义前缀（例如 `jq-1.8.2`），会自动生成带 `regex` 的 checkver 对象。安装器型 EXE（Setup/Installer）会被跳过。MSI 和缺少可执行文件的压缩包需要手动编写清单。
+
+生成清单时只读取压缩包目录或流式扫描文件头，临时下载的文件在生成结束后清理。读取 `.7z` 需要 PATH 中有 `7z` 或 `7zz`（可执行 `scoop install 7zip`）。读取 `.tar.gz` / `.tgz` 使用 Go 内置解码器，解压数据须小于 4 GiB。单个压缩包最多扫描 100,000 个普通文件。
 
 任何一步失败都会回滚本次写入的文件，不会影响仓库其他内容。
 

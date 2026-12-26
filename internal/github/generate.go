@@ -1,16 +1,13 @@
 package github
 
 import (
-	"archive/zip"
 	"bytes"
-	"cmp"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"sync"
 )
@@ -204,10 +201,13 @@ func Generate(client *Client, opts GenerateOptions) (*Generated, error) {
 }
 
 func buildAssetEntry(client *Client, tmpDir, arch string, a Asset, appName, repoName string, progress func(string, ...any)) (selectedAsset, error) {
-	ext := strings.ToLower(filepath.Ext(a.Name))
+	ext := assetExtension(a.Name)
+	if ext == "" {
+		return selectedAsset{}, fmt.Errorf("%w: 不支持的资产类型 %s", ErrUnsupported, a.Name)
+	}
 	hash := digestHash(a.Digest)
 	var localPath string
-	if hash == "" || ext == ".zip" {
+	if hash == "" || ext != ".exe" {
 		localPath = filepath.Join(tmpDir, arch+"-"+safeFilename(a.Name))
 		progress("下载 %s ...", a.Name)
 		computed, err := client.DownloadToFile(a.BrowserDownloadURL, localPath)
@@ -225,17 +225,15 @@ func buildAssetEntry(client *Client, tmpDir, arch string, a Asset, appName, repo
 
 	entry := selectedAsset{Arch: arch, Asset: a, Hash: hash}
 	switch ext {
-	case ".zip":
-		extractDir, bin, err := inspectZip(localPath, appName, repoName, a.Name)
+	case ".exe":
+		entry.Bin = a.Name
+	default:
+		extractDir, bin, err := inspectArchive(localPath, appName, repoName, a.Name)
 		if err != nil {
 			return selectedAsset{}, fmt.Errorf("%s: %w", a.Name, err)
 		}
 		entry.ExtractDir = extractDir
 		entry.Bin = bin
-	case ".exe":
-		entry.Bin = a.Name
-	default:
-		return selectedAsset{}, fmt.Errorf("%w: 不支持的资产类型 %s", ErrUnsupported, a.Name)
 	}
 	return entry, nil
 }
@@ -308,7 +306,7 @@ func selectAssets(assets []Asset, repoName, appName string) (map[string]Asset, e
 		for _, a := range assets {
 			names = append(names, a.Name)
 		}
-		return nil, fmt.Errorf("%w: Release 中没有可用的 Windows .zip/.exe 资产（共 %d 个: %s）",
+		return nil, fmt.Errorf("%w: Release 中没有可用的 Windows .zip/.7z/.tar.gz/.tgz/.exe 资产（共 %d 个: %s）",
 			ErrUnsupported, len(assets), strings.Join(names, ", "))
 	}
 
@@ -340,8 +338,8 @@ func betterCandidate(a, b assetCandidate) bool {
 }
 
 func classifyAsset(a Asset, repoName, appName string) (assetCandidate, bool) {
-	ext := strings.ToLower(filepath.Ext(a.Name))
-	if ext != ".zip" && ext != ".exe" {
+	ext := assetExtension(a.Name)
+	if ext == "" {
 		return assetCandidate{}, false
 	}
 	lower := strings.ToLower(a.Name)
@@ -384,10 +382,13 @@ func classifyAsset(a Asset, repoName, appName string) (assetCandidate, bool) {
 	if hasAnyToken(tokens, "portable", "standalone") {
 		score += 5
 	}
-	if ext == ".zip" {
+	switch ext {
+	case ".zip":
+		score += 3
+	case ".exe":
 		score += 2
-	} else {
-		score += 1
+	default:
+		score++
 	}
 	if strings.Contains(lower, strings.ToLower(appName)) || strings.Contains(lower, strings.ToLower(repoName)) {
 		score += 10
@@ -452,76 +453,39 @@ func containsAny(s string, subs ...string) bool {
 	return false
 }
 
-// inspectZip determines extract_dir and the primary executable inside a zip.
-func inspectZip(zipPath, appName, repoName, assetName string) (extractDir, bin string, err error) {
-	zr, err := zip.OpenReader(zipPath)
+// inspectArchive shares directory detection and executable ranking across formats.
+func inspectArchive(filename, appName, repoName, assetName string) (extractDir, bin string, err error) {
+	files, err := archiveFiles(filename, assetExtension(assetName))
 	if err != nil {
-		return "", "", fmt.Errorf("%w: 打开压缩包失败: %v", ErrUnsupported, err)
-	}
-	defer zr.Close()
-
-	var files []string
-	for _, f := range zr.File {
-		if f.FileInfo().IsDir() {
-			continue
-		}
-		name := strings.ReplaceAll(f.Name, "\\", "/")
-		name = strings.TrimPrefix(name, "./")
-		name = strings.TrimLeft(name, "/")
-		if name == "" || strings.HasSuffix(name, "/") {
-			continue
-		}
-		if strings.HasPrefix(name, "__MACOSX/") || strings.Contains(name, "/__MACOSX/") || strings.HasSuffix(name, ".DS_Store") {
-			continue
-		}
-		files = append(files, name)
+		return "", "", fmt.Errorf("%w: 读取压缩包失败: %v", ErrUnsupported, err)
 	}
 	if len(files) == 0 {
 		return "", "", fmt.Errorf("%w: 压缩包为空", ErrUnsupported)
 	}
 
-	first := ""
-	sameTop := true
-	hasRootFile := false
-	for _, f := range files {
-		parts := strings.SplitN(f, "/", 2)
-		if len(parts) == 1 {
-			hasRootFile = true
-			break
+	if top, _, nested := strings.Cut(files[0], "/"); nested {
+		extractDir = top
+		for _, f := range files[1:] {
+			if !strings.HasPrefix(f, top+"/") {
+				extractDir = ""
+				break
+			}
 		}
-		if first == "" {
-			first = parts[0]
-		} else if parts[0] != first {
-			sameTop = false
-			break
-		}
-	}
-	if !hasRootFile && sameTop && first != "" {
-		extractDir = first
 	}
 
-	relFiles := make([]string, 0, len(files))
-	for _, f := range files {
-		if extractDir != "" {
-			f = strings.TrimPrefix(f, extractDir+"/")
-		}
-		relFiles = append(relFiles, f)
-	}
-
-	type exeCandidate struct {
-		rel   string
-		score int
-	}
 	assetTokens := nameTokens(strings.ToLower(assetName))
 	appLower := strings.ToLower(appName)
 	repoLower := strings.ToLower(repoName)
-	var exes []exeCandidate
-	for _, f := range relFiles {
-		if !strings.HasSuffix(strings.ToLower(f), ".exe") {
+	var bestScore int
+	for _, f := range files {
+		if !strings.EqualFold(path.Ext(f), ".exe") {
 			continue
 		}
+		if extractDir != "" {
+			f = strings.TrimPrefix(f, extractDir+"/")
+		}
 		base := path.Base(f)
-		stem := strings.ToLower(strings.TrimSuffix(base, filepath.Ext(base)))
+		stem := strings.ToLower(strings.TrimSuffix(base, path.Ext(base)))
 		score := 0
 		switch {
 		case stem == appLower || stem == repoLower:
@@ -548,18 +512,15 @@ func inspectZip(zipPath, appName, repoName, assetName string) (extractDir, bin s
 			}
 		}
 		score -= len(f)
-		exes = append(exes, exeCandidate{rel: f, score: score})
+		// Keep the lexicographically first path on ties without sorting all executables.
+		if bin == "" || score > bestScore || (score == bestScore && f < bin) {
+			bin, bestScore = f, score
+		}
 	}
-	if len(exes) == 0 {
+	if bin == "" {
 		return "", "", fmt.Errorf("%w: 压缩包中没有找到 .exe 文件", ErrUnsupported)
 	}
-	slices.SortFunc(exes, func(a, b exeCandidate) int {
-		if c := cmp.Compare(b.score, a.score); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.rel, b.rel)
-	})
-	return extractDir, exes[0].rel, nil
+	return extractDir, bin, nil
 }
 
 func tagRegexFromTemplate(tmpl string) string {

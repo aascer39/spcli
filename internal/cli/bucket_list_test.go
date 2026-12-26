@@ -144,3 +144,14 @@ func TestBucketListOfficialForwardsAndRejectsJSON(t *testing.T) {
 		t.Errorf("official --json launched scoop: %v", readFakeCalls(t, logPath)[before:])
 	}
 }
+
+func TestBucketListVerboseTimings(t *testing.T) {
+	root := t.TempDir()
+	cfg := setupCLIEnv(t, root)
+	writeCLIFile(t, filepath.Join(root, "buckets", "main", "bucket", "demo.json"), "{}")
+	out, stderr, code := runCLI(t, "--config", cfg, "bucket", "list", "--verbose", "--json")
+	if code != 0 || !json.Valid([]byte(out)) || !strings.Contains(stderr, "bucket list: total=") ||
+		!strings.Contains(stderr, "main: manifests=") || !strings.Contains(stderr, "metadata=") {
+		t.Fatalf("code=%d stdout=%q stderr=%q", code, out, stderr)
+	}
+}

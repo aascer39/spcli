@@ -78,3 +78,21 @@ func TestUnknownFlagReturnsExitCode2(t *testing.T) {
 		t.Errorf("unknown flag: exit code = %d (err=%v), want 2", code, err)
 	}
 }
+
+func TestVersionAndConfigPathSkipInitialization(t *testing.T) {
+	cfg := filepath.Join(t.TempDir(), "broken.toml")
+	if err := os.WriteFile(cfg, []byte("[invalid"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out, stderr, code := runCLI(t, "--config", cfg, "version", "--json")
+	if code != 0 || !strings.Contains(out, "\"version\"") || stderr != "" {
+		t.Fatalf("version: code=%d stdout=%q stderr=%q", code, out, stderr)
+	}
+	out, stderr, code = runCLI(t, "--config", cfg, "config", "path")
+	if code != 0 || strings.TrimSpace(out) != cfg || stderr != "" {
+		t.Fatalf("config path: code=%d stdout=%q stderr=%q", code, out, stderr)
+	}
+	if _, _, code := runCLI(t, "--config", cfg, "config", "list"); code == 0 {
+		t.Fatal("config list must still validate the file")
+	}
+}

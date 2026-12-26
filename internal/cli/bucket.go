@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -189,9 +190,16 @@ func newBucketListCmd() *cobra.Command {
 				return nil
 			}
 
+			start := time.Now()
 			infos, err := st.sc.ListBuckets()
 			if err != nil {
 				return fail(5, err)
+			}
+			if st.verbose {
+				fmt.Fprintf(os.Stderr, "bucket list: total=%s (parallel)\n", time.Since(start))
+				for _, info := range infos {
+					fmt.Fprintf(os.Stderr, "  %s: manifests=%s metadata=%s\n", info.Name, info.ManifestTime, info.MetadataTime)
+				}
 			}
 			rows := make([]bucketListRow, 0, len(infos))
 			table := make([][]string, 0, len(infos))

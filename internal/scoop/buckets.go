@@ -25,6 +25,8 @@ type BucketInfo struct {
 	Updated        time.Time
 	UpdatedUnknown bool
 	Manifests      int
+	ManifestTime   time.Duration `json:"-"`
+	MetadataTime   time.Duration `json:"-"`
 }
 
 // bucketGit runs a read-only local git command for bucket inspection. It is a
@@ -107,12 +109,14 @@ func (s *Scoop) bucketInfo(name string) (BucketInfo, error) {
 	if err != nil {
 		return BucketInfo{}, err
 	}
+	start := time.Now()
 	manifests, err := countBucketManifests(manifestsDir)
 	if err != nil {
 		return BucketInfo{}, err
 	}
 	info := BucketInfo{Name: name, Path: dir, Manifests: manifests}
 
+	metadataStart := time.Now()
 	_, gitErr := localStat(filepath.Join(dir, ".git"))
 	switch {
 	case gitErr == nil:
@@ -152,6 +156,10 @@ func (s *Scoop) bucketInfo(name string) (BucketInfo, error) {
 		}
 	default:
 		return BucketInfo{}, fmt.Errorf("读取 bucket %s 的 .git 失败: %w", name, gitErr)
+	}
+	if s.Runner != nil && s.Runner.Verbose {
+		info.ManifestTime = metadataStart.Sub(start)
+		info.MetadataTime = time.Since(metadataStart)
 	}
 	return info, nil
 }

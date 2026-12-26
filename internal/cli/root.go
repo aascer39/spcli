@@ -126,6 +126,9 @@ func newRootCmd() *cobra.Command {
 
 使用 "scoop-sp help <命令>" 查看某个命令的详细用法。`,
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+			if cmd.Annotations["skipInit"] == "true" {
+				return nil
+			}
 			return initState(cmd)
 		},
 	}
@@ -221,8 +224,9 @@ func initState(cmd *cobra.Command) error {
 
 func newVersionCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:   "version",
-		Short: "显示 scoop-sp 版本",
+		Use:         "version",
+		Annotations: map[string]string{"skipInit": "true"},
+		Short:       "显示 scoop-sp 版本",
 		Run: func(cmd *cobra.Command, args []string) {
 			if st.jsonOut {
 				_ = ui.JSON(os.Stdout, map[string]string{"version": Version})

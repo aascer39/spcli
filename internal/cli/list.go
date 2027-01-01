@@ -62,26 +62,38 @@ func newListCmd() *cobra.Command {
 				return nil
 			}
 
-			var re *regexp.Regexp
+			var matchName func(string) bool
 			if query != "" {
 				compiled, err := regexp.Compile("(?i)" + query)
 				if err != nil {
 					return fail(2, fmt.Errorf("无效的查询正则 %q: %w", query, err))
 				}
-				re = compiled
+				matchName = compiled.MatchString
 			}
 
 			rows := make([]listRow, 0)
-			table := make([][]string, 0)
+			var table [][]string
+			addRow := func(row listRow) {
+				if st.jsonOut {
+					rows = append(rows, row)
+					return
+				}
+				source := row.Source
+				if source == "" {
+					source = "-"
+				}
+				version := row.Version
+				if row.Outdated {
+					version += " -> " + row.LatestVersion
+				}
+				table = append(table, []string{row.Name, version, source, row.Updated, row.Info})
+			}
 			if !outdated {
-				apps, err := st.sc.ListApps()
+				apps, err := st.sc.ListAppsMatching(matchName)
 				if err != nil {
 					return fail(5, err)
 				}
 				for _, a := range apps {
-					if re != nil && !re.MatchString(a.Name) {
-						continue
-					}
 					updated := ""
 					if !a.Updated.IsZero() {
 						updated = a.Updated.Format("2006-01-02 15:04:05")
@@ -90,7 +102,7 @@ func newListCmd() *cobra.Command {
 					if a.InfoErr != nil {
 						errMsg = a.InfoErr.Error()
 					}
-					row := listRow{
+					addRow(listRow{
 						Name:         a.Name,
 						Version:      a.Version,
 						Source:       a.Source,
@@ -105,26 +117,17 @@ func newListCmd() *cobra.Command {
 						Architecture: a.Architecture,
 						Bucket:       a.Bucket,
 						URL:          a.URL,
-					}
-					rows = append(rows, row)
-					src := a.Source
-					if src == "" {
-						src = "-"
-					}
-					table = append(table, []string{a.Name, a.Version, src, updated, row.Info})
+					})
 				}
 			} else {
 				if !noUpdate && !st.jsonOut {
 					refreshBuckets()
 				}
-				statuses, err := st.sc.ListStatuses(scoop.StatusOptions{Offline: true})
+				statuses, err := st.sc.ListStatuses(scoop.StatusOptions{Offline: true, MatchName: matchName})
 				if err != nil {
 					return fail(5, err)
 				}
 				for _, s := range statuses {
-					if re != nil && !re.MatchString(s.Name) {
-						continue
-					}
 					if !s.Outdated {
 						continue
 					}
@@ -132,7 +135,7 @@ func newListCmd() *cobra.Command {
 					if !s.Updated.IsZero() {
 						updated = s.Updated.Format("2006-01-02 15:04:05")
 					}
-					row := listRow{
+					addRow(listRow{
 						Name:          s.Name,
 						Version:       s.InstalledVersion,
 						LatestVersion: s.LatestVersion,
@@ -150,13 +153,7 @@ func newListCmd() *cobra.Command {
 						Architecture:  s.Architecture,
 						Bucket:        s.Bucket,
 						URL:           s.URL,
-					}
-					rows = append(rows, row)
-					src := s.Source
-					if src == "" {
-						src = "-"
-					}
-					table = append(table, []string{s.Name, s.InstalledVersion + " -> " + s.LatestVersion, src, updated, row.Info})
+					})
 				}
 			}
 			if st.jsonOut {

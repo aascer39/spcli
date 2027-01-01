@@ -237,7 +237,10 @@ syncMode=script-only（默认）的应用只同步安装脚本等非版本字段
 				return nil
 			}
 
-			opts := syncOptions{check: check, dryRun: dryRun, force: force}
+			opts := syncOptions{
+				check: check, dryRun: dryRun, force: force,
+				validate: manifest.NewValidator(st.sc.SchemaPath),
+			}
 			raws := prefetchUpstreamManifests(targets, tracked)
 			results := make([]syncResult, 0, len(targets))
 			var synced []string
@@ -313,9 +316,10 @@ syncMode=script-only（默认）的应用只同步安装脚本等非版本字段
 }
 
 type syncOptions struct {
-	check  bool
-	dryRun bool
-	force  bool
+	check    bool
+	dryRun   bool
+	force    bool
+	validate func([]byte) ([]string, []string)
 }
 
 type fetchedManifest struct {
@@ -364,19 +368,21 @@ func syncOneApp(app string, src upstream.Source, opts syncOptions, raw []byte, f
 		return syncResult{App: app, Status: "up-to-date", Detail: src.Repo + "/" + src.Path}, true
 	}
 	scriptOnly := src.SyncMode == upstream.SyncModeScriptOnly
+	var scriptMerge upstream.ScriptMergePlan
 	changeLabel := "上游已修改"
 	if scriptOnly {
-		scriptChanged, serr := upstream.HasScriptChanges(src.Baseline, raw)
+		prepared, serr := upstream.PrepareScriptMerge(src.Baseline, raw)
 		if serr != nil {
 			return failRes("error", "比较上游脚本失败: %v", serr)
 		}
-		if !scriptChanged {
+		if !prepared.Changed() {
 			return syncResult{
 				App:    app,
 				Status: "up-to-date",
 				Detail: fmt.Sprintf("上游仅修改版本字段（script-only 忽略，%s -> %s）", upstream.ShortHash(src.UpstreamSHA256, 8), upstream.ShortHash(newHash, 8)),
 			}, true
 		}
+		scriptMerge = prepared
 		changeLabel = "上游安装脚本已修改"
 	}
 	hashDetail := fmt.Sprintf("%s (%s -> %s)", changeLabel, upstream.ShortHash(src.UpstreamSHA256, 8), upstream.ShortHash(newHash, 8))
@@ -395,17 +401,18 @@ func syncOneApp(app string, src upstream.Source, opts syncOptions, raw []byte, f
 	}
 	var merged []byte
 	var conflicts []string
-	mergeOpts := upstream.MergeOptions{ScriptOnly: scriptOnly, Force: opts.force}
-	if opts.force && !scriptOnly {
+	if scriptOnly {
+		merged, conflicts, err = scriptMerge.Merge(local, opts.force)
+	} else if opts.force {
 		merged = append([]byte(nil), raw...)
 	} else {
-		merged, conflicts, err = upstream.MergeWithOptions(src.Baseline, local, raw, mergeOpts)
-		if err != nil {
-			return failRes("error", "合并上游清单失败: %v", err)
-		}
-		if len(conflicts) > 0 {
-			return failRes("conflict", "本地与上游同时修改了字段: %s", strings.Join(conflicts, ", "))
-		}
+		merged, conflicts, err = upstream.Merge(src.Baseline, local, raw)
+	}
+	if err != nil {
+		return failRes("error", "合并上游清单失败: %v", err)
+	}
+	if len(conflicts) > 0 {
+		return failRes("conflict", "本地与上游同时修改了字段: %s", strings.Join(conflicts, ", "))
 	}
 	if opts.dryRun {
 		return syncResult{App: app, Status: "would-sync", Detail: hashDetail}, true
@@ -434,7 +441,7 @@ func syncOneApp(app string, src upstream.Source, opts syncOptions, raw []byte, f
 		restore()
 		return failRes("error", "读取更新后的清单失败: %v", err)
 	}
-	if errs, _ := validateManifest(updated, app); len(errs) > 0 {
+	if errs, _ := opts.validate(updated); len(errs) > 0 {
 		restore()
 		return failRes("error", "同步后的清单校验失败: %s", strings.Join(errs, "; "))
 	}

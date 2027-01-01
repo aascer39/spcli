@@ -2,11 +2,11 @@ package scoop
 
 import (
 	"bytes"
-	"cmp"
 	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -31,12 +31,21 @@ func isUNCPath(p string) bool {
 	if len(p) < 2 {
 		return false
 	}
+	// Win32 extended drive paths share the leading backslashes with UNC.
+	// Exempt only the drive-root form. Extended UNC and other device
+	// namespaces still take the conservative UNC handling path.
+	if runtime.GOOS == "windows" && len(p) >= 7 && strings.HasPrefix(p, `\\?\`) {
+		drive := p[4] | 0x20
+		if drive >= 'a' && drive <= 'z' && p[5] == ':' && p[6] == '\\' {
+			return false
+		}
+	}
 	isSlash := func(b byte) bool { return b == '/' || b == '\\' }
 	return isSlash(p[0]) && isSlash(p[1])
 }
 
-// IsUNCPath reports whether p starts with a UNC prefix in either slash
-// spelling. It must be called before cleaning the path.
+// IsUNCPath reports whether p needs UNC handling, in either slash spelling.
+// Call it before cleaning the path.
 func IsUNCPath(p string) bool { return isUNCPath(p) }
 
 func cleanRootPath(p string) string {
@@ -158,17 +167,14 @@ func (s *Scoop) ManifestsDir(bucket string) string {
 
 // Buckets lists installed bucket names sorted alphabetically.
 func (s *Scoop) Buckets() []string {
-	entries, err := os.ReadDir(s.BucketsDir())
-	if err != nil {
-		return nil
-	}
+	dir := s.BucketsDir()
+	entries, _ := localReadDir(dir)
 	var names []string
 	for _, e := range entries {
-		if e.IsDir() {
+		if ok, _ := bucketEntryIsDir(dir, e); ok {
 			names = append(names, e.Name())
 		}
 	}
-	slices.Sort(names)
 	return names
 }
 
@@ -178,9 +184,18 @@ func (s *Scoop) HasBucket(name string) bool {
 }
 
 func (s *Scoop) ManifestPath(bucket, app string) (string, bool) {
-	p := filepath.Join(s.ManifestsDir(bucket), app+".json")
-	st, err := os.Stat(p)
-	return p, err == nil && !st.IsDir()
+	p, found, _ := s.findManifestFileChecked(bucket, app)
+	return p, found
+}
+
+// BucketManifestLookup reuses the layout and nested manifest index for a
+// single batch of lookups in one bucket.
+func (s *Scoop) BucketManifestLookup(bucket string) func(string) bool {
+	cache := newQueryCache()
+	return func(app string) bool {
+		_, found, _ := s.findManifestFileCheckedCached(bucket, app, cache)
+		return found
+	}
 }
 
 // ManifestNames lists app names available in a bucket.
@@ -287,7 +302,7 @@ func readScoopConfigForRoot(root string) map[string]any {
 
 func parseScoopConfig(data []byte) map[string]any {
 	var cfg map[string]any
-	if err := json.Unmarshal(stripBOM(data), &cfg); err != nil {
+	if err := json.Unmarshal(manifest.JSONText(data), &cfg); err != nil {
 		return nil
 	}
 	return cfg
@@ -388,122 +403,4 @@ func (s *Scoop) FindApp(app, personal string, preferPersonal bool) (bucket, path
 		}
 	}
 	return "", "", false
-}
-
-// Search returns manifests matching keyword.
-// Name matches take priority; description matches are only returned when no
-// name matches exist. bucket == "" searches all buckets.
-// Manifests are filtered by filename before parsing, so a name query only
-// parses candidate manifests; descriptions are scanned only as a fallback.
-// Manifests are read concurrently by a small worker pool.
-func (s *Scoop) Search(keyword, bucket string) []manifest.Meta {
-	kw := strings.ToLower(strings.TrimSpace(keyword))
-	buckets := s.Buckets()
-	if bucket != "" {
-		buckets = []string{bucket}
-	}
-
-	var tasks []searchTask
-	for _, b := range buckets {
-		dir := s.ManifestsDir(b)
-		for _, name := range s.ManifestNames(b) {
-			tasks = append(tasks, searchTask{bucket: b, name: name, path: filepath.Join(dir, name+".json")})
-		}
-	}
-	if len(tasks) == 0 {
-		return nil
-	}
-
-	var nameIdx []int
-	for i, t := range tasks {
-		if kw == "" || strings.Contains(strings.ToLower(t.name), kw) {
-			nameIdx = append(nameIdx, i)
-		}
-	}
-	nameMatches := parseSearchTasks(tasks, nameIdx, "")
-	if len(nameMatches) > 0 {
-		slices.SortStableFunc(nameMatches, func(a, b manifest.Meta) int {
-			return cmp.Compare(matchRank(a.Name, kw), matchRank(b.Name, kw))
-		})
-		return nameMatches
-	}
-	if kw == "" {
-		return nil
-	}
-
-	// Skip corrupt name candidates already attempted above. Read bounded
-	// batches in directory order so the limit is deterministic across workers.
-	descIdx := make([]int, 0, len(tasks)-len(nameIdx))
-	for i := range tasks {
-		if len(nameIdx) > 0 && nameIdx[0] == i {
-			nameIdx = nameIdx[1:]
-			continue
-		}
-		descIdx = append(descIdx, i)
-	}
-	const limit = 50
-	var hits []manifest.Meta
-	for batch := range slices.Chunk(descIdx, 128) {
-		hits = append(hits, parseSearchTasks(tasks, batch, kw)...)
-		if len(hits) >= limit {
-			return hits[:limit]
-		}
-	}
-	return hits
-}
-
-type searchTask struct {
-	bucket string
-	name   string
-	path   string
-}
-
-func parseSearchTasks(tasks []searchTask, idxs []int, needle string) []manifest.Meta {
-	out := make([]manifest.Meta, len(idxs))
-	runParallel(len(idxs), func(j int) {
-		t := tasks[idxs[j]]
-		data, err := localReadFile(t.path)
-		if err != nil || (needle != "" && !mayContainDescription(data, needle)) {
-			return
-		}
-		meta, err := manifest.ParseMeta(data)
-		if err != nil || (needle != "" && !strings.Contains(strings.ToLower(meta.Description), needle)) {
-			return
-		}
-		meta.Name, meta.Bucket, meta.Path = t.name, t.bucket, t.path
-		out[j] = meta
-	})
-	return slices.DeleteFunc(out, func(m manifest.Meta) bool { return m.Path == "" })
-}
-
-// Reject only clear ASCII misses. Escapes and Unicode can change the
-// length or spelling of a match, so defer those files to the JSON decoder.
-func mayContainDescription(data []byte, needle string) bool {
-	if bytes.IndexByte(data, '\\') >= 0 {
-		return true
-	}
-	for i, c := range data {
-		if c >= 128 {
-			return true
-		}
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		if c == needle[0] && len(data)-i >= len(needle) && bytes.EqualFold(data[i:i+len(needle)], []byte(needle)) {
-			return true
-		}
-	}
-	return false
-}
-
-func matchRank(name, kw string) int {
-	lower := strings.ToLower(name)
-	switch {
-	case lower == kw:
-		return 0
-	case strings.HasPrefix(lower, kw):
-		return 1
-	default:
-		return 2
-	}
 }

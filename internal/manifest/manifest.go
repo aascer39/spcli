@@ -3,14 +3,18 @@ package manifest
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
+	textunicode "golang.org/x/text/encoding/unicode"
 )
 
 // Meta is the small subset of a manifest that scoop-sp displays.
@@ -25,7 +29,16 @@ type Meta struct {
 	HasAutoupdate bool
 }
 
-func stripBOM(data []byte) []byte {
+// JSONText converts BOM-marked UTF-16 manifests to UTF-8 and removes an
+// optional UTF-8 BOM. Plain UTF-8 keeps its original backing bytes.
+func JSONText(data []byte) []byte {
+	if len(data) >= 2 && len(data)%2 == 0 &&
+		((data[0] == 0xff && data[1] == 0xfe) || (data[0] == 0xfe && data[1] == 0xff)) {
+		decoder := textunicode.UTF16(textunicode.LittleEndian, textunicode.ExpectBOM).NewDecoder()
+		if decoded, err := decoder.Bytes(data); err == nil {
+			return decoded
+		}
+	}
 	return bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
 }
 
@@ -45,26 +58,104 @@ func ReadMeta(path string) (Meta, error) {
 	return meta, nil
 }
 
+type rawMeta struct {
+	Version     string           `json:"version"`
+	Description string           `json:"description"`
+	Homepage    string           `json:"homepage"`
+	Checkver    jsonFieldPresent `json:"checkver"`
+	Autoupdate  jsonFieldPresent `json:"autoupdate"`
+}
+
+type jsonFieldPresent bool
+
+func (p *jsonFieldPresent) UnmarshalJSON([]byte) error {
+	*p = true
+	return nil
+}
+
 // ParseMeta parses display metadata from manifest bytes.
 func ParseMeta(data []byte) (Meta, error) {
-	data = stripBOM(data)
-	var raw struct {
-		Version     string          `json:"version"`
-		Description string          `json:"description"`
-		Homepage    string          `json:"homepage"`
-		Checkver    json.RawMessage `json:"checkver"`
-		Autoupdate  json.RawMessage `json:"autoupdate"`
-	}
-	if err := json.Unmarshal(data, &raw); err != nil {
+	var raw rawMeta
+	if err := json.Unmarshal(JSONText(data), &raw); err != nil {
 		return Meta{}, err
 	}
+	return raw.meta(), nil
+}
+
+func (raw rawMeta) meta() Meta {
 	return Meta{
 		Version:       raw.Version,
 		Description:   raw.Description,
 		Homepage:      raw.Homepage,
-		HasCheckver:   len(raw.Checkver) > 0,
-		HasAutoupdate: len(raw.Autoupdate) > 0,
-	}, nil
+		HasCheckver:   bool(raw.Checkver),
+		HasAutoupdate: bool(raw.Autoupdate),
+	}
+}
+
+// ListMeta reads direct bucket manifests in app-name order. Unreadable and
+// invalid files are omitted; a directory read error is returned to callers.
+func ListMeta(dir string) ([]Meta, error) {
+	return listMeta(dir, false)
+}
+
+func listMeta(dir string, strict bool) ([]Meta, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	type manifestFile struct {
+		filename string
+		name     string
+	}
+	var files []manifestFile
+	for _, entry := range entries {
+		base := entry.Name()
+		ext := filepath.Ext(base)
+		if !entry.IsDir() && strings.EqualFold(ext, ".json") {
+			files = append(files, manifestFile{filename: base, name: strings.TrimSuffix(base, ext)})
+		}
+	}
+	slices.SortStableFunc(files, func(a, b manifestFile) int { return strings.Compare(a.name, b.name) })
+	metas := make([]Meta, len(files))
+	var errorsByFile []error
+	if strict {
+		errorsByFile = make([]error, len(files))
+	}
+	runFileWorkers(len(files), func(i int) {
+		file := files[i]
+		m, err := ReadMeta(filepath.Join(dir, file.filename))
+		if err == nil {
+			m.Name = file.name
+			metas[i] = m
+		} else if strict {
+			errorsByFile[i] = err
+		}
+	})
+	for _, err := range errorsByFile {
+		if err != nil {
+			return nil, err
+		}
+	}
+	return slices.DeleteFunc(metas, func(m Meta) bool { return m.Path == "" }), nil
+}
+
+func runFileWorkers(count int, work func(int)) {
+	workers := min(count, runtime.GOMAXPROCS(0), 8)
+	if workers <= 1 {
+		for i := range count {
+			work(i)
+		}
+		return
+	}
+	var wg sync.WaitGroup
+	for worker := range workers {
+		wg.Go(func() {
+			for i := worker; i < count; i += workers {
+				work(i)
+			}
+		})
+	}
+	wg.Wait()
 }
 
 func nonEmptyString(v any) (string, bool) {
@@ -92,9 +183,13 @@ func hasHash(v any) bool {
 // It returns blocking errors and non-blocking warnings.
 func Validate(data []byte) (errs []string, warns []string) {
 	var raw any
-	if err := json.Unmarshal(data, &raw); err != nil {
+	if err := json.Unmarshal(JSONText(data), &raw); err != nil {
 		return []string{"JSON 解析失败: " + err.Error()}, nil
 	}
+	return validateStructure(raw)
+}
+
+func validateStructure(raw any) (errs, warns []string) {
 	obj, ok := raw.(map[string]any)
 	if !ok {
 		return []string{"清单必须是 JSON 对象"}, nil
@@ -165,62 +260,114 @@ type compiledSchema struct {
 	err string
 }
 
-// schemaCache memoizes compiled schemas by path so bulk validation does not
-// re-read and recompile Scoop's schema for every manifest.
-var schemaCache sync.Map
-
-func loadSchema(schemaPath string) (*jsonschema.Schema, string) {
-	if v, ok := schemaCache.Load(schemaPath); ok {
-		cs := v.(compiledSchema)
-		return cs.sch, cs.err
+func loadSchema(schemaPath string) compiledSchema {
+	if schemaPath == "" {
+		return compiledSchema{}
 	}
 	schemaData, err := os.ReadFile(schemaPath)
 	if err != nil {
-		return nil, ""
+		return compiledSchema{}
 	}
 	compiler := jsonschema.NewCompiler()
-	schemaDoc, err := jsonschema.UnmarshalJSON(bytes.NewReader(schemaData))
+	schemaDoc, err := jsonschema.UnmarshalJSON(bytes.NewReader(JSONText(schemaData)))
 	if err != nil {
-		cs := compiledSchema{err: "加载 schema 失败: " + err.Error()}
-		schemaCache.Store(schemaPath, cs)
-		return nil, cs.err
+		return compiledSchema{err: "加载 schema 失败: " + err.Error()}
 	}
 	if err := compiler.AddResource("scoop-schema.json", schemaDoc); err != nil {
-		cs := compiledSchema{err: "加载 schema 失败: " + err.Error()}
-		schemaCache.Store(schemaPath, cs)
-		return nil, cs.err
+		return compiledSchema{err: "加载 schema 失败: " + err.Error()}
 	}
 	sch, err := compiler.Compile("scoop-schema.json")
 	if err != nil {
-		cs := compiledSchema{err: "编译 schema 失败: " + err.Error()}
-		schemaCache.Store(schemaPath, cs)
-		return nil, cs.err
+		return compiledSchema{err: "编译 schema 失败: " + err.Error()}
 	}
-	schemaCache.Store(schemaPath, compiledSchema{sch: sch})
-	return sch, ""
+	return compiledSchema{sch: sch}
 }
 
-// SchemaValidate validates a manifest against Scoop's schema.json when available.
-// The bool result reports whether schema validation actually ran.
-func SchemaValidate(data []byte, schemaPath string) (bool, []string) {
-	if schemaPath == "" {
-		return false, nil
-	}
-	sch, schemaErr := loadSchema(schemaPath)
-	if sch == nil {
-		if schemaErr == "" {
-			return false, nil
+// ValidateWithSchema checks the manifest structure and, when available, the
+// Scoop schema. Both checks use the same decoded JSON with exact numbers.
+func ValidateWithSchema(data []byte, findSchema func() string) (errs, warns []string) {
+	return NewValidator(findSchema)(data)
+}
+
+// NewValidator lazily compiles the schema once for a batch. Subsequent
+// batches load a fresh schema even when the file path stays the same.
+func NewValidator(findSchema func() string) func([]byte) ([]string, []string) {
+	schema := sync.OnceValue(func() compiledSchema { return loadSchema(findSchema()) })
+	return func(data []byte) (errs, warns []string) {
+		instance, err := jsonschema.UnmarshalJSON(bytes.NewReader(JSONText(data)))
+		if err != nil {
+			return []string{"JSON 解析失败: " + err.Error()}, nil
 		}
-		return true, []string{schemaErr}
+		errs, warns = validateStructure(instance)
+		if len(errs) == 0 {
+			errs = schema().validate(instance)
+		}
+		return errs, warns
 	}
-	inst, err := jsonschema.UnmarshalJSON(bytes.NewReader(data))
-	if err != nil {
-		return true, []string{"JSON 解析失败: " + err.Error()}
+}
+
+// FileValidation holds the read failure or validation diagnostics for one path.
+type FileValidation struct {
+	ReadError error
+	Errors    []string
+	Warnings  []string
+}
+
+// ValidateFiles checks manifests concurrently using one schema per batch.
+// Results have the same order as paths.
+func ValidateFiles(paths []string, findSchema func() string) []FileValidation {
+	validate := NewValidator(findSchema)
+	results := make([]FileValidation, len(paths))
+	runFileWorkers(len(paths), func(i int) {
+		data, err := readValidationFile(paths[i])
+		if err != nil {
+			results[i].ReadError = err
+			return
+		}
+		results[i].Errors, results[i].Warnings = validate(data)
+	})
+	return results
+}
+
+// Prefer a direct read so normal lookups need no directory scan. A manifest
+// listed on a case-sensitive filesystem may have an uppercase extension.
+func readValidationFile(path string) ([]byte, error) {
+	data, err := os.ReadFile(path)
+	if !errors.Is(err, fs.ErrNotExist) {
+		return data, err
 	}
-	if err := sch.Validate(inst); err != nil {
-		return true, []string{"schema 校验失败: " + err.Error()}
+	dir, wanted := filepath.Dir(path), filepath.Base(path)
+	entries, dirErr := os.ReadDir(dir)
+	if dirErr != nil {
+		return nil, err
 	}
-	return true, nil
+	var match string
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.EqualFold(entry.Name(), wanted) {
+			continue
+		}
+		if match != "" {
+			return nil, fmt.Errorf("多个清单与 %s 匹配", path)
+		}
+		match = entry.Name()
+	}
+	if match == "" {
+		return nil, err
+	}
+	return os.ReadFile(filepath.Join(dir, match))
+}
+
+func (schema compiledSchema) validate(instance any) []string {
+	if schema.sch == nil {
+		if schema.err == "" {
+			return nil
+		}
+		return []string{schema.err}
+	}
+	if err := schema.sch.Validate(instance); err != nil {
+		return []string{"schema 校验失败: " + err.Error()}
+	}
+	return nil
 }
 
 const (
@@ -242,30 +389,18 @@ func SyncReadme(readmePath, bucketDir string) (bool, error) {
 		return false, fmt.Errorf("README 缺少 %s / %s 标记", ReadmeStart, ReadmeEnd)
 	}
 
-	entries, err := os.ReadDir(bucketDir)
+	metas, err := listMeta(bucketDir, true)
 	if err != nil {
 		return false, err
 	}
-	var names []string
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
-			continue
-		}
-		names = append(names, strings.TrimSuffix(e.Name(), ".json"))
-	}
-	slices.Sort(names)
 
 	var sb strings.Builder
 	sb.WriteString(ReadmeStart + "\n\n| 软件 | 版本 | 说明 |\n| --- | --- | --- |\n")
-	for _, n := range names {
-		meta, err := ReadMeta(filepath.Join(bucketDir, n+".json"))
-		if err != nil {
-			return false, err
-		}
+	for _, meta := range metas {
 		desc := strings.ReplaceAll(meta.Description, "|", "\\|")
 		desc = strings.ReplaceAll(desc, "\r", " ")
 		desc = strings.ReplaceAll(desc, "\n", " ")
-		fmt.Fprintf(&sb, "| [%s](bucket/%s.json) | %s | %s |\n", n, n, meta.Version, desc)
+		fmt.Fprintf(&sb, "| [%s](bucket/%s) | %s | %s |\n", meta.Name, filepath.Base(meta.Path), meta.Version, desc)
 	}
 	sb.WriteString("\n" + ReadmeEnd)
 

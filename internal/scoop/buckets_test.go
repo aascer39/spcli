@@ -6,6 +6,7 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -56,6 +57,7 @@ func TestListBucketsAndInfoLinkedRoots(t *testing.T) {
 	outside := t.TempDir()
 	writeFile(t, filepath.Join(outside, "secret.json"), `{"version":"9"}`)
 	makeDirLink(t, filepath.Join(legacyTarget, "linkednested"), outside)
+	makeDirLink(t, filepath.Join(legacyTarget, "directory.JSON"), outside)
 
 	s := &Scoop{Root: root}
 	infos, err := s.ListBuckets()
@@ -88,6 +90,22 @@ func TestListBucketsAndInfoLinkedRoots(t *testing.T) {
 	}
 	if secret := s.Info("secret"); secret.ManifestStatus != "missing" {
 		t.Errorf("nested link was followed: %+v", secret)
+	}
+}
+
+func BenchmarkCountBucketManifests(b *testing.B) {
+	dir := b.TempDir()
+	const manifests = 2000
+	for i := range manifests {
+		subdir := filepath.Join(dir, fmt.Sprintf("group-%02d", i/100))
+		writeFile(b, filepath.Join(subdir, fmt.Sprintf("tool-%04d.json", i)), `{"version":"1"}`)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		count, err := countBucketManifests(dir)
+		if err != nil || count != manifests {
+			b.Fatalf("count = %d, %v; want %d", count, err, manifests)
+		}
 	}
 }
 

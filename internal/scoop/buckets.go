@@ -172,6 +172,10 @@ func (s *Scoop) manifestsDirChecked(bucket string) (string, error) {
 	dir := s.BucketDir(bucket)
 	modern := filepath.Join(dir, "bucket")
 	st, err := localStat(modern)
+	return resolveManifestsDir(dir, modern, st, err)
+}
+
+func resolveManifestsDir(dir, modern string, st fs.FileInfo, err error) (string, error) {
 	if err == nil {
 		if st.IsDir() {
 			return modern, nil
@@ -198,30 +202,12 @@ func (s *Scoop) manifestsDirChecked(bucket string) (string, error) {
 // symlink/junction/reparse point so linked bucket roots work. Nested links are
 // never followed recursively, and callback paths keep the original root prefix.
 func walkRootNoFollowLinks(root string, fn fs.WalkDirFunc) error {
-	info, err := localLstat(root)
+	walkRoot, err := resolveWalkRoot(root)
 	if err != nil {
 		return err
 	}
-	walkRoot := root
-	if !info.IsDir() {
-		st, statErr := localStat(root)
-		if statErr != nil {
-			return statErr
-		}
-		if !st.IsDir() {
-			return fmt.Errorf("%s 不是目录", root)
-		}
-		resolved := resolveLink(root)
-		if resolved == "" {
-			return fmt.Errorf("无法解析链接 %s", root)
-		}
-		walkRoot = resolved
-	}
 	return localWalkDir(walkRoot, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if p != walkRoot && d.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0 && d.IsDir() {
+		if err == nil && p != walkRoot && d.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0 && d.IsDir() {
 			return fs.SkipDir
 		}
 		orig := p
@@ -236,32 +222,72 @@ func walkRootNoFollowLinks(root string, fn fs.WalkDirFunc) error {
 				orig = filepath.Join(root, rel)
 			}
 		}
-		return fn(orig, d, nil)
+		return fn(orig, d, err)
 	})
 }
 
+func resolveWalkRoot(root string) (string, error) {
+	info, err := localLstat(root)
+	if err != nil {
+		return "", err
+	}
+	if info.IsDir() {
+		return root, nil
+	}
+	st, err := localStat(root)
+	if err != nil {
+		return "", err
+	}
+	if !st.IsDir() {
+		return "", fmt.Errorf("%s 不是目录", root)
+	}
+	resolved := resolveLink(root)
+	if resolved == "" {
+		return "", fmt.Errorf("无法解析链接 %s", root)
+	}
+	return resolved, nil
+}
+
 func countBucketManifests(dir string) (int, error) {
-	count := 0
-	err := walkRootNoFollowLinks(dir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			if p != dir {
-				switch strings.ToLower(d.Name()) {
-				case ".git", "deprecated":
-					return fs.SkipDir
-				}
-			}
-			return nil
-		}
-		if strings.EqualFold(filepath.Ext(d.Name()), ".json") {
-			count++
-		}
-		return nil
-	})
+	count, err := countManifestsInDir(dir)
 	if err != nil {
 		return 0, fmt.Errorf("统计 bucket 清单 %s 失败: %w", dir, err)
+	}
+	return count, nil
+}
+
+// Directory enumeration already gives us the names and types needed for a
+// count. Build paths only when descending or checking a manifest link.
+func countManifestsInDir(dir string) (int, error) {
+	entries, err := localReadDir(dir)
+	if err != nil {
+		return 0, err
+	}
+	count := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		linked := entry.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0
+		if entry.IsDir() {
+			if linked || strings.EqualFold(name, ".git") || strings.EqualFold(name, "deprecated") {
+				continue
+			}
+			n, err := countManifestsInDir(filepath.Join(dir, name))
+			if err != nil {
+				return 0, err
+			}
+			count += n
+			continue
+		}
+		if !strings.EqualFold(filepath.Ext(name), ".json") {
+			continue
+		}
+		if linked {
+			isDir, err := bucketEntryIsDir(dir, entry)
+			if err != nil || isDir {
+				continue
+			}
+		}
+		count++
 	}
 	return count, nil
 }

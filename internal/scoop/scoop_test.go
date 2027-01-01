@@ -1,6 +1,7 @@
 package scoop
 
 import (
+	"encoding/binary"
 	"fmt"
 	"io/fs"
 	"os"
@@ -9,6 +10,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unicode/utf16"
+
+	"github.com/aascer39/spcli/internal/manifest"
 )
 
 func writeManifest(t testing.TB, path, version, desc string) {
@@ -197,6 +201,181 @@ func TestSearchBOMNameMatch(t *testing.T) {
 	}
 }
 
+func writeUTF16File(t testing.TB, order binary.AppendByteOrder, path, text string) {
+	t.Helper()
+	data := order.AppendUint16(nil, 0xFEFF)
+	for _, word := range utf16.Encode([]rune(text)) {
+		data = order.AppendUint16(data, word)
+	}
+	writeFile(t, path, string(data))
+}
+
+func TestUTF16ManifestsAcrossLocalQueries(t *testing.T) {
+	isolateScoopEnv(t)
+	for _, tc := range []struct {
+		name  string
+		order binary.AppendByteOrder
+	}{{"LE", binary.LittleEndian}, {"BE", binary.BigEndian}} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeUTF16File(t, tc.order, filepath.Join(root, "buckets", "main", "bucket", "app.json"),
+				`{"version":"2","description":"portable 示例 🚀"}`)
+			app := filepath.Join(root, "apps", "app")
+			writeUTF16File(t, tc.order, filepath.Join(app, "current", "scoop-manifest.json"), `{"version":"1"}`)
+			writeFile(t, filepath.Join(app, "1", "scoop-install.json"), `{"bucket":"main"}`)
+
+			s := &Scoop{Root: root}
+			if got := s.Search("示例 🚀", "main"); len(got) != 1 || got[0].Version != "2" {
+				t.Errorf("Search = %+v, want version 2 by description", got)
+			}
+			if got := s.Info("app"); !got.Installed || got.InstalledVersion != "1" ||
+				got.ManifestStatus != "ok" || got.Description != "portable 示例 🚀" {
+				t.Errorf("Info = %+v, want installed version and decoded description", got)
+			}
+			got, err := s.ListStatuses(StatusOptions{Offline: true})
+			if err != nil || len(got) != 1 || !got[0].Outdated || got[0].LatestVersion != "2" {
+				t.Errorf("ListStatuses = %+v, %v, want update to version 2", got, err)
+			}
+		})
+	}
+}
+
+func TestSearchManifestLayouts(t *testing.T) {
+	root := t.TempDir()
+	buckets := filepath.Join(root, "buckets")
+	paths := []string{
+		filepath.Join(buckets, "legacy", "nested", "layout-app.json"),
+		filepath.Join(buckets, "modern", "bucket", "nested", "layout-app.JSON"),
+	}
+	for _, path := range paths {
+		writeManifest(t, path, "1", "")
+	}
+	for _, path := range []string{
+		filepath.Join(buckets, "legacy", "Deprecated", "layout-app.json"),
+		filepath.Join(buckets, "legacy", ".git", "layout-app.json"),
+		filepath.Join(buckets, "modern", "layout-app.json"),
+	} {
+		writeManifest(t, path, "2", "")
+	}
+	s := &Scoop{Root: root}
+	got := s.Search("layout-app", "")
+	if len(got) != len(paths) {
+		t.Fatalf("search results = %+v, want two active manifests", got)
+	}
+	for i, path := range paths {
+		if got[i].Path != path || got[i].Version != "1" {
+			t.Errorf("result %d = %+v, want version 1 at %s", i, got[i], path)
+		}
+	}
+	if got := s.Search("layout-app", ".."); len(got) != 0 {
+		t.Errorf("bucket filter outside the bucket directory returned %+v", got)
+	}
+}
+
+func TestSearchNameReadsOnlyCandidatesInAppNameOrder(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "buckets", "main", "bucket")
+	for _, name := range []string{"app", "app-tools", "other"} {
+		writeManifest(t, filepath.Join(dir, name+".json"), "1", "ordered result")
+	}
+	var reads atomic.Int64
+	read := localReadFile
+	t.Cleanup(func() { localReadFile = read })
+	localReadFile = func(path string) ([]byte, error) {
+		reads.Add(1)
+		return read(path)
+	}
+	s := &Scoop{Root: root}
+	got := s.Search("ap", "")
+	if len(got) != 2 || got[0].Name != "app" || got[1].Name != "app-tools" || reads.Load() != 2 {
+		t.Fatalf("search returned %+v after reading %d files", got, reads.Load())
+	}
+	got = s.Search("ordered result", "")
+	if len(got) != 3 || got[0].Name != "app" || got[1].Name != "app-tools" || got[2].Name != "other" {
+		t.Fatalf("description search returned %+v, want app, app-tools, other", got)
+	}
+}
+
+func TestSearchManifestCommands(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "buckets", "main", "bucket")
+	writeFile(t, filepath.Join(dir, "client.json"),
+		"\xef\xbb\xbf"+`{"version":"1","bin":["tools\\runner.exe",["actual.exe","term\u0069nal","ignore-argument"]],"shortcuts":[["gui.exe","Start Client","ignore-shortcut-arg","ignore-icon.ico"]]}`)
+	writeFile(t, filepath.Join(dir, "utility.json"), `{"version":"2","bin":"tools/single-tool.exe"}`)
+	writeFile(t, filepath.Join(dir, "mixed.json"),
+		`{"version":"3","bin":[null,{"unexpected":"ignore-object"},[42,"fallback-alias"],["solo.exe"]],"shortcuts":[null,[false,"Fallback Shortcut",{"extra":"ignore-object"}]]}`)
+	writeFile(t, filepath.Join(dir, "broken.json"), `{"bin":"terminal.exe"`)
+	s := &Scoop{Root: root}
+	for query, want := range map[string]string{
+		"runner": "client", "terminal": "client", "start client": "client", "single-tool": "utility",
+		"fallback-alias": "mixed", "solo": "mixed", "fallback shortcut": "mixed",
+	} {
+		if got := s.Search(query, "main"); len(got) != 1 || got[0].Name != want {
+			t.Errorf("search %q = %+v, want %s", query, got, want)
+		}
+	}
+	for _, query := range []string{"ignore-argument", "ignore-shortcut-arg", "ignore-icon", "ignore-object", "tools"} {
+		if got := s.Search(query, "main"); len(got) != 0 {
+			t.Errorf("search %q = %+v, want no results", query, got)
+		}
+	}
+}
+
+func TestSearchUsesConfiguredArchitectureCommands(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "buckets", "main", "bucket", "client.json"), `{
+		"version":"3",
+		"bin":"generic-console.exe",
+		"shortcuts":[["gui.exe","Open Client"]],
+		"architecture":{
+			"arm64":{"shortcuts":[["old.exe","Old Shortcut"]]},
+			"ARM64":{"bin":[["arm/tool.exe","arm-console"]]},
+			"64bit":{"bin":"x64-console.exe","shortcuts":[ ]},
+			"32bit":{"bin":"x86-console.exe"}
+		}
+	}`)
+	s := &Scoop{Root: root}
+	for arch, binary := range map[string]string{"aarch64": "arm-console", "amd64": "x64-console", "x86": "x86-console"} {
+		t.Run(arch, func(t *testing.T) {
+			writeFile(t, filepath.Join(root, "config.json"), `{"default_architecture":"`+arch+`"}`)
+			for _, query := range []string{"arm-console", "x64-console", "x86-console", "open client", "generic-console", "old shortcut"} {
+				got := s.Search(query, "main")
+				if query == binary || query == "open client" {
+					if len(got) != 1 || got[0].Name != "client" || got[0].Version != "3" {
+						t.Errorf("search %q = %+v, want client version 3", query, got)
+					}
+				} else if len(got) != 0 {
+					t.Errorf("search %q = %+v, want no results", query, got)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkSearchCommandMatch(b *testing.B) {
+	data := []byte(`{"version":"1","description":"CLI tools","bin":[["bin/tool.exe","lookup-alias"]],"installer":{"script":"` +
+		strings.Repeat("x", 16384) + `"}}`)
+	b.ReportAllocs()
+	for b.Loop() {
+		meta, matched := manifest.MatchSearchMeta(data, "lookup-alias", func() string { return "64bit" })
+		if !matched || meta.Version != "1" {
+			b.Fatal("expected command match for version 1")
+		}
+	}
+}
+
+func BenchmarkSearchArchitectureCommandMatch(b *testing.B) {
+	variant := `{"bin":[["bin/tool.exe","platform-alias"]],"installer":{"script":"` + strings.Repeat("x", 4096) + `"}}`
+	data := []byte(`{"version":"1","architecture":{"32bit":` + variant + `,"64bit":` + variant + `,"arm64":` + variant + `}}`)
+	b.ReportAllocs()
+	for b.Loop() {
+		meta, matched := manifest.MatchSearchMeta(data, "platform-alias", func() string { return "arm64" })
+		if !matched || meta.Version != "1" {
+			b.Fatal("expected architecture command match for version 1")
+		}
+	}
+}
+
 func BenchmarkSearchNameMatch(b *testing.B) {
 	root := b.TempDir()
 	dir := filepath.Join(root, "buckets", "main", "bucket")
@@ -307,9 +486,14 @@ func TestListBucketsErrorOrder(t *testing.T) {
 	for _, n := range []string{"beta", "alpha"} {
 		writeManifest(t, filepath.Join(root, "buckets", n, "bucket", "a.json"), "1", "")
 	}
-	orig := localWalkDir
-	t.Cleanup(func() { localWalkDir = orig })
-	localWalkDir = func(dir string, fn fs.WalkDirFunc) error { return os.ErrPermission }
+	orig := localReadDir
+	t.Cleanup(func() { localReadDir = orig })
+	localReadDir = func(dir string) ([]fs.DirEntry, error) {
+		if filepath.Base(dir) == "bucket" {
+			return nil, os.ErrPermission
+		}
+		return orig(dir)
+	}
 	_, err := (&Scoop{Root: root}).ListBuckets()
 	if err == nil || !strings.Contains(err.Error(), "alpha") {
 		t.Fatalf("first error %v", err)

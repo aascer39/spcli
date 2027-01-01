@@ -135,6 +135,27 @@ func TestMergeReportsNonGeneratedConflicts(t *testing.T) {
 	}
 }
 
+func TestMergeVisitsFieldsFromAllInputs(t *testing.T) {
+	base := []byte(`{"description":"base","installer":{"script":"base","args":"base"},"obsolete":true}`)
+	local := []byte(`{"description":"local","installer":{"script":"local","args":"local"},"notes":"mine","shared":"local"}`)
+	incoming := []byte(`{"description":"upstream","installer":{"script":"upstream","args":"upstream"},"obsolete":true,"homepage":"https://example.com","shared":"upstream"}`)
+	merged, conflicts, err := Merge(base, local, incoming)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantConflicts := []string{"description", "installer.args", "installer.script", "shared"}
+	if !reflect.DeepEqual(conflicts, wantConflicts) {
+		t.Fatalf("conflicts = %v, want %v", conflicts, wantConflicts)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(merged, &obj); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := obj["obsolete"]; exists || obj["notes"] != "mine" || obj["homepage"] != "https://example.com" || obj["shared"] != "upstream" {
+		t.Fatalf("unexpected merged fields: %s", merged)
+	}
+}
+
 func TestMergeGeneratedConflictPrefersIncoming(t *testing.T) {
 	base := []byte(`{"version":"1.0","architecture":{"64bit":{"url":"https://v1","hash":"h1"}}}`)
 	local := []byte(`{"version":"1.1","architecture":{"64bit":{"url":"https://v1.1","hash":"h11"}},"notes":"mine"}`)
@@ -218,6 +239,67 @@ func TestHasScriptChanges(t *testing.T) {
 	}
 }
 
+func TestMergeTreatsAutoupdateTemplatesAsCustomFields(t *testing.T) {
+	base := []byte(`{"version":"1","autoupdate":{"architecture":{"64bit":{"url":"https://base/$version"}}}}`)
+	local := []byte(`{"version":"1","autoupdate":{"architecture":{"64bit":{"url":"https://local/$version"}}}}`)
+	update := []byte(`{"version":"2","autoupdate":{"architecture":{"64bit":{"url":"https://base/$version"}}}}`)
+	merged, conflicts, err := Merge(base, local, update)
+	if err != nil || len(conflicts) != 0 || !strings.Contains(string(merged), "https://local/$version") {
+		t.Errorf("full merge = %s, conflicts=%v, err=%v; want local template", merged, conflicts, err)
+	}
+	incoming := []byte(`{"version":"2","autoupdate":{"architecture":{"64bit":{"url":"https://incoming/$version"}}}}`)
+	for _, options := range []MergeOptions{{}, {ScriptOnly: true}} {
+		_, conflicts, err := MergeWithOptions(base, local, incoming, options)
+		if err != nil || len(conflicts) != 1 || conflicts[0] != "autoupdate.architecture.64bit.url" {
+			t.Errorf("merge options %+v = conflicts %v, %v; want template conflict", options, conflicts, err)
+		}
+	}
+}
+
+func TestMergePreservesExactJSONNumbers(t *testing.T) {
+	base := []byte(`{"custom":{"count":9007199254740992,"ratio":0},"description":"old"}`)
+	local := []byte(`{"custom":{"count":9007199254740993,"ratio":1.234567890123456789},"description":"old"}`)
+	incoming := []byte(`{"custom":{"count":9007199254740992,"ratio":0},"description":"new"}`)
+	merged, conflicts, err := Merge(base, local, incoming)
+	if err != nil || len(conflicts) != 0 || !strings.Contains(string(merged), "9007199254740993") ||
+		!strings.Contains(string(merged), "1.234567890123456789") {
+		t.Fatalf("merge = %s, conflicts=%v, err=%v; want exact custom values", merged, conflicts, err)
+	}
+	incoming = []byte(`{"custom":{"count":9007199254740994,"ratio":0},"description":"new"}`)
+	_, conflicts, err = Merge(base, local, incoming)
+	if err != nil || len(conflicts) != 1 || conflicts[0] != "custom.count" {
+		t.Fatalf("conflicts = %v, %v; want custom.count", conflicts, err)
+	}
+}
+
+func TestHasScriptChangesComparesNumericValues(t *testing.T) {
+	base := []byte(`{"custom":[{"count":9007199254740992,"zero":0,"ratio":0.0123,"negative":-10}]}`)
+	equivalent := []byte(`{"custom":[{"count":9007199254740992.0,"zero":-0e20,"ratio":123e-4,"negative":-1.00E+1}]}`)
+	changed := []byte(`{"custom":[{"count":9007199254740993,"zero":0,"ratio":0.0123,"negative":-10}]}`)
+	for _, tc := range []struct {
+		manifest []byte
+		want     bool
+	}{{equivalent, false}, {changed, true}} {
+		if got, err := HasScriptChanges(base, tc.manifest); err != nil || got != tc.want {
+			t.Errorf("HasScriptChanges(%s) = %v, %v; want %v", tc.manifest, got, err, tc.want)
+		}
+	}
+	if _, err := HasScriptChanges(base, []byte(`{} {}`)); err == nil {
+		t.Error("expected trailing JSON to be rejected")
+	}
+}
+
+func BenchmarkHasScriptChanges(b *testing.B) {
+	base := []byte(`{"version":"1","architecture":{"64bit":{"url":"https://base/1","hash":"old","bin":"tool.exe"}},"autoupdate":{"architecture":{"64bit":{"url":"https://base/$version","hash":{"url":"https://base/sums"}}}},"pre_install":["Prepare"]}`)
+	incoming := []byte(`{"version":"2","architecture":{"64bit":{"url":"https://base/2","hash":"new","bin":"tool.exe"}},"autoupdate":{"architecture":{"64bit":{"url":"https://base/$version","hash":{"url":"https://base/sums"}}}},"pre_install":["Prepare"]}`)
+	b.ReportAllocs()
+	for b.Loop() {
+		if changed, err := HasScriptChanges(base, incoming); changed || err != nil {
+			b.Fatalf("script change = %v, %v", changed, err)
+		}
+	}
+}
+
 func TestScriptOnlyMergePreservesGeneratedAndSyncsScript(t *testing.T) {
 	base := []byte(`{"version":"0.1.6157","description":"d","architecture":{"64bit":{"url":"https://old/0.1.6157","hash":"h-old"}},"pre_install":["old"],"autoupdate":{"architecture":{"64bit":{"url":"https://old/v$version"}}}}`)
 	local := []byte(`{"version":"0.1.6891","description":"d","architecture":{"64bit":{"url":"https://new/0.1.6891","hash":"h-local"}},"pre_install":["old"],"autoupdate":{"architecture":{"64bit":{"url":"https://old/v$version"}}}}`)
@@ -244,6 +326,77 @@ func TestScriptOnlyMergePreservesGeneratedAndSyncsScript(t *testing.T) {
 	tmpl := obj["autoupdate"].(map[string]any)["architecture"].(map[string]any)["64bit"].(map[string]any)
 	if tmpl["url"] != "https://new/v$version" {
 		t.Errorf("autoupdate url template not synced: %v", tmpl)
+	}
+}
+
+const scriptOnlyArchitectureLocal = `{"version":"1","architecture":{"64bit":{"url":"https://local/1","hash":"local","bin":"old.exe"}}}`
+const scriptOnlyArchitectureIncoming = `{"version":"2","architecture":{"64bit":{"url":"https://upstream/2","hash":"upstream","bin":"new.exe"}}}`
+
+func TestScriptOnlyMergePreservesDownloadsWhenArchitectureChanges(t *testing.T) {
+	local := []byte(scriptOnlyArchitectureLocal)
+	incoming := []byte(scriptOnlyArchitectureIncoming)
+	merged, conflicts, err := MergeWithOptions(local, local, incoming, MergeOptions{ScriptOnly: true})
+	if err != nil || len(conflicts) != 0 || !strings.Contains(string(merged), "https://local/1") ||
+		!strings.Contains(string(merged), `"hash": "local"`) || !strings.Contains(string(merged), "new.exe") {
+		t.Fatalf("merged = %s, conflicts=%v, err=%v; want local downloads and upstream bin", merged, conflicts, err)
+	}
+}
+
+func TestScriptOnlyMergeKeepsDownloadsWhenUpstreamRemovesArchitecture(t *testing.T) {
+	local := []byte(scriptOnlyArchitectureLocal)
+	incoming := []byte(`{"version":"2","pre_install":["updated"]}`)
+	for _, force := range []bool{false, true} {
+		merged, conflicts, err := MergeWithOptions(local, local, incoming, MergeOptions{ScriptOnly: true, Force: force})
+		if err != nil || len(conflicts) != 0 || !strings.Contains(string(merged), "https://local/1") ||
+			!strings.Contains(string(merged), `"hash": "local"`) || strings.Contains(string(merged), "old.exe") {
+			t.Errorf("force=%v: merged=%s, conflicts=%v, err=%v; want only local downloads retained", force, merged, conflicts, err)
+		}
+	}
+}
+
+func BenchmarkScriptOnlyMergeArchitecture(b *testing.B) {
+	local, incoming := []byte(scriptOnlyArchitectureLocal), []byte(scriptOnlyArchitectureIncoming)
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, conflicts, err := MergeWithOptions(local, local, incoming, MergeOptions{ScriptOnly: true}); err != nil || len(conflicts) != 0 {
+			b.Fatalf("conflicts=%v, err=%v", conflicts, err)
+		}
+	}
+}
+
+func TestPreparedScriptMergeKeepsDecodedInputsUnchanged(t *testing.T) {
+	base := []byte(scriptOnlyArchitectureLocal)
+	incoming := []byte(scriptOnlyArchitectureIncoming)
+	plan, err := PrepareScriptMerge(base, incoming)
+	if err != nil || !plan.Changed() {
+		t.Fatalf("prepare = %+v, %v; want script change", plan, err)
+	}
+	for _, force := range []bool{false, true} {
+		merged, conflicts, err := plan.Merge(base, force)
+		if err != nil || len(conflicts) != 0 || !strings.Contains(string(merged), "https://local/1") {
+			t.Fatalf("force=%v: merge=%s, conflicts=%v, err=%v", force, merged, conflicts, err)
+		}
+	}
+	// An installation without a local architecture URL uses the original
+	// incoming URL, never the value inserted by previous merges.
+	local := []byte(`{"version":"1","architecture":{"64bit":{"bin":"old.exe"}}}`)
+	merged, conflicts, err := plan.Merge(local, true)
+	if err != nil || len(conflicts) != 0 || !strings.Contains(string(merged), "https://upstream/2") || !plan.Changed() {
+		t.Fatalf("reused plan: merge=%s, conflicts=%v, err=%v", merged, conflicts, err)
+	}
+}
+
+func BenchmarkScriptSyncCheckAndMerge(b *testing.B) {
+	local, incoming := []byte(scriptOnlyArchitectureLocal), []byte(scriptOnlyArchitectureIncoming)
+	b.ReportAllocs()
+	for b.Loop() {
+		plan, err := PrepareScriptMerge(local, incoming)
+		if err != nil || !plan.Changed() {
+			b.Fatalf("script change expected, err=%v", err)
+		}
+		if _, conflicts, err := plan.Merge(local, false); err != nil || len(conflicts) != 0 {
+			b.Fatalf("conflicts=%v, err=%v", conflicts, err)
+		}
 	}
 }
 

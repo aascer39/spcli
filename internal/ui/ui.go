@@ -19,11 +19,7 @@ func JSON(w io.Writer, v any) error {
 
 // IsTerminal reports whether f is attached to an interactive terminal.
 func IsTerminal(f *os.File) bool {
-	info, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	return info.Mode()&os.ModeCharDevice != 0
+	return isTerminal(f)
 }
 
 // Confirm asks a yes/no question on stdin. Default is no.
@@ -49,7 +45,7 @@ func ColorEnabled(mode string) bool {
 	case "always", "true", "on":
 		return true
 	}
-	return IsTerminal(os.Stdout)
+	return terminalSupportsANSI(os.Stdout)
 }
 
 func color(enabled bool, code, s string) string {

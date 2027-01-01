@@ -24,6 +24,10 @@ func TestCompareVersions(t *testing.T) {
 		{"1.0_1", "1.0_2", 1},
 		{"1.0+build", "1.0-build", 0},
 		{"1.10", "1.9", -1},
+		{"01.002", "1.2", 0},
+		{"1.2", "1.2.0", 1},
+		{"1..2", "1.2", 0},
+		{"1.9223372036854775809", "1.9223372036854775808", -1},
 		{"17.0.17-10-0.56.0", "17.0.18-8-0.57.0", 1},
 		{"8.0.472-8", "8.0.514-1", 1},
 		{"21.0.9-10-100000002.0", "21.0.13-100000002.0", 1},
@@ -41,6 +45,14 @@ func TestCompareVersions(t *testing.T) {
 	}
 	if got := CompareVersions("nightly", "nightly", false); got != 0 {
 		t.Errorf("nightly equal compare = %d, want 0", got)
+	}
+}
+
+func BenchmarkCompareDottedVersions(b *testing.B) {
+	for b.Loop() {
+		if CompareVersions("2026.07.12.1", "2026.07.12.10", false) != 1 {
+			b.Fatal("unexpected version ordering")
+		}
 	}
 }
 

@@ -7,6 +7,8 @@ import (
 	"io/fs"
 	"path/filepath"
 	"strings"
+
+	"github.com/aascer39/spcli/internal/manifest"
 )
 
 // InfoResult describes an app's local installation and local manifest state.
@@ -153,11 +155,6 @@ func (s *Scoop) loadInfoBucketManifest(res *InfoResult, bucket, app string) {
 		res.ManifestError = fmt.Sprintf("UNC 清单路径默认不访问: %s", bucket)
 		return
 	}
-	if _, err := s.manifestsDirChecked(bucket); err != nil {
-		res.ManifestStatus = "error"
-		res.ManifestError = err.Error()
-		return
-	}
 	p, found, err := s.findManifestFileChecked(bucket, app)
 	if err != nil {
 		res.ManifestStatus = "error"
@@ -211,26 +208,30 @@ func (s *Scoop) searchInfoManifest(res *InfoResult, app string) {
 		res.ManifestError = err.Error()
 		return
 	}
+	type manifestLocation struct {
+		path  string
+		found bool
+		err   error
+	}
+	locations := make([]manifestLocation, len(buckets))
+	runParallel(len(buckets), func(i int) {
+		p, found, err := s.findManifestFileChecked(buckets[i], app)
+		locations[i] = manifestLocation{p, found, err}
+	})
 	var candidates []string
 	firstErr := ""
 	selected := false
-	for _, b := range buckets {
-		if _, err := s.manifestsDirChecked(b); err != nil {
+	for i, location := range locations {
+		if location.err != nil {
 			if firstErr == "" {
-				firstErr = err.Error()
+				firstErr = location.err.Error()
 			}
 			continue
 		}
-		p, found, err := s.findManifestFileChecked(b, app)
-		if err != nil {
-			if firstErr == "" {
-				firstErr = err.Error()
-			}
+		if !location.found {
 			continue
 		}
-		if !found {
-			continue
-		}
+		b, p := buckets[i], location.path
 		candidates = append(candidates, b)
 		if selected {
 			continue
@@ -287,7 +288,7 @@ func (s *Scoop) loadInfoManifestFile(res *InfoResult, path string) {
 		Homepage    string          `json:"homepage"`
 		Depends     json.RawMessage `json:"depends"`
 	}
-	if err := json.Unmarshal(stripBOM(data), &m); err != nil {
+	if err := json.Unmarshal(manifest.JSONText(data), &m); err != nil {
 		res.ManifestStatus = "error"
 		res.ManifestError = fmt.Sprintf("解析清单 %s 失败: %v", path, err)
 		return

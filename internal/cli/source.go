@@ -27,9 +27,9 @@ func newSourceCmd() *cobra.Command {
   scoop-sp source --all aascer        把目标 bucket 中有的已安装软件全部切换过去
   scoop-sp source nu aascer --update  切换后立即执行 scoop update nu
 
-切换只修改 apps\<app>\current\scoop-install.json 中的 bucket 字段（并移除
-url 字段，避免 scoop update 继续使用旧 URL）。下次执行 scoop update <app>
-时就会从新的上游拉取清单和安装包。`,
+切换会修改当前版本的 scoop-install.json 或旧版 install.json，将 bucket
+设为新来源并移除 url。启用 NO_JUNCTION 时按安装元数据选择版本目录。
+下次执行 scoop update <app> 时会从新来源拉取清单和安装包。`,
 		Args: cobra.MaximumNArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			switch {
@@ -74,10 +74,11 @@ func showSourceList() error {
 		Missing      bool   `json:"missing,omitempty"`
 	}
 	apps := st.sc.InstalledApps()
+	readInfo := st.sc.InstallInfoSummaryReader()
 	rows := make([]row, 0, len(apps))
 	table := make([][]string, 0, len(apps))
 	for _, app := range apps {
-		info, err := st.sc.ReadInstallInfo(app)
+		info, err := readInfo(app)
 		if err != nil {
 			missing := errors.Is(err, scoop.ErrNoInstallInfo)
 			if !missing {
@@ -226,13 +227,15 @@ func runSourceAll(bucket string, dryRun, runUpdate, yes bool) error {
 	}
 	var plans []sourceAllPlan
 	var skipped []string
+	hasManifest := st.sc.BucketManifestLookup(bucket)
+	readInfo := st.sc.InstallInfoSummaryReader()
 	for _, app := range st.sc.InstalledApps() {
-		info, err := st.sc.ReadInstallInfo(app)
-		if err != nil {
+		if !hasManifest(app) {
 			skipped = append(skipped, app)
 			continue
 		}
-		if _, ok := st.sc.ManifestPath(bucket, app); !ok {
+		info, err := readInfo(app)
+		if err != nil {
 			skipped = append(skipped, app)
 			continue
 		}

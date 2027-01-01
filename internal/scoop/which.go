@@ -69,9 +69,6 @@ func (s *Scoop) resolveCommandPath(command, found string) (WhichResult, error) {
 		switch strings.ToLower(filepath.Ext(found)) {
 		case ".exe":
 			shimFile = strings.TrimSuffix(found, filepath.Ext(found)) + ".shim"
-		case ".shim", ".cmd", ".ps1":
-		default:
-			return WhichResult{}, fmt.Errorf("%w: 不支持的 shim 格式: %s", ErrCommandNotFound, found)
 		}
 		target, err := parseShimTarget(shimFile)
 		if err != nil {
@@ -89,29 +86,40 @@ func findCommandOnPath(command string) (string, bool) {
 		}
 		return "", false
 	}
+	ranks := commandCandidateRanks(command)
 	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
 		if strings.TrimSpace(dir) == "" {
 			continue
 		}
-		if p, ok := findCommandInDir(dir, command); ok {
+		if p, ok := findCommandInDir(dir, ranks); ok {
 			return p, true
 		}
 	}
 	return "", false
 }
 
-func findCommandInDir(dir, command string) (string, bool) {
+func findCommandInDir(dir string, ranks map[string]int) (string, bool) {
 	entries, err := localReadDir(dir)
 	if err != nil {
 		return "", false
 	}
-	files := map[string]string{}
+	bestRank := len(ranks)
+	var best string
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
 		}
-		files[strings.ToLower(e.Name())] = e.Name()
+		if rank, ok := ranks[strings.ToLower(e.Name())]; ok && rank <= bestRank {
+			bestRank, best = rank, e.Name()
+		}
 	}
+	if best != "" {
+		return filepath.Join(dir, best), true
+	}
+	return "", false
+}
+
+func commandCandidateRanks(command string) map[string]int {
 	lower := strings.ToLower(command)
 	exts := commandExtensions()
 	explicitExt := false
@@ -143,17 +151,13 @@ func findCommandInDir(dir, command string) (string, bool) {
 	if runtime.GOOS != "windows" || filepath.Ext(lower) != "" {
 		candidates = append(candidates, lower)
 	}
-	seen := map[string]bool{}
+	ranks := make(map[string]int, len(candidates))
 	for _, c := range candidates {
-		if seen[c] {
-			continue
-		}
-		seen[c] = true
-		if actual, ok := files[c]; ok {
-			return filepath.Join(dir, actual), true
+		if _, exists := ranks[c]; !exists {
+			ranks[c] = len(ranks)
 		}
 	}
-	return "", false
+	return ranks
 }
 
 func commandExtensions() []string {
@@ -187,8 +191,7 @@ func parseShimTarget(shimFile string) (string, error) {
 		return "", fmt.Errorf("%w: 无法读取 shim %s: %v", ErrCommandNotFound, shimFile, err)
 	}
 	text := string(stripBOM(data))
-	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
-	first := firstNonEmptyLine(lines)
+	first := firstNonEmptyLine(text)
 
 	var target string
 	switch strings.ToLower(filepath.Ext(shimFile)) {
@@ -205,7 +208,16 @@ func parseShimTarget(shimFile string) (string, error) {
 			target = strings.TrimSpace(strings.Trim(strings.TrimSpace(m[1]), `"'`))
 		}
 	default:
-		return "", fmt.Errorf("%w: 不支持的 shim 格式: %s", ErrCommandNotFound, shimFile)
+		header, rest, _ := strings.Cut(text, "\n")
+		if strings.TrimRight(header, "\r") != "#!/bin/sh" {
+			return "", fmt.Errorf("%w: 不支持的 shim 格式: %s", ErrCommandNotFound, shimFile)
+		}
+		comment, _, _ := strings.Cut(rest, "\n")
+		// Scoop puts the target in the first comment after the shebang.
+		// Do not infer it from quoted arguments or the shell script body.
+		if m := shimPS1CommentRe.FindStringSubmatch(strings.TrimRight(comment, "\r")); m != nil {
+			target = strings.TrimSpace(strings.Trim(strings.TrimSpace(m[1]), `"'`))
+		}
 	}
 	if target == "" {
 		return "", fmt.Errorf("%w: 无法解析 shim %s 的目标路径", ErrCommandNotFound, shimFile)
@@ -217,8 +229,8 @@ func parseShimTarget(shimFile string) (string, error) {
 	return resolved, nil
 }
 
-func firstNonEmptyLine(lines []string) string {
-	for _, line := range lines {
+func firstNonEmptyLine(text string) string {
+	for line := range strings.Lines(text) {
 		if trimmed := strings.TrimSpace(line); trimmed != "" {
 			return trimmed
 		}

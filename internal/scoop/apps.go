@@ -9,11 +9,12 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/aascer39/spcli/internal/manifest"
 )
 
 // InstalledApp describes one app directory discovered under the local or
@@ -50,12 +51,17 @@ type appDir struct {
 // directory (or unreadable global directory) is returned as an error instead
 // of being reported as a healthy empty installation.
 func (s *Scoop) ListApps() ([]InstalledApp, error) {
-	root := s.effectiveRoot()
-	cfg := readScoopConfigForRoot(root)
-	return s.listApps(root, cfg, newQueryCache())
+	return s.ListAppsMatching(nil)
 }
 
-func (s *Scoop) listApps(root string, cfg map[string]any, cache *queryCache) ([]InstalledApp, error) {
+// ListAppsMatching applies a name filter before reading per-app metadata.
+func (s *Scoop) ListAppsMatching(matchName func(string) bool) ([]InstalledApp, error) {
+	root := s.effectiveRoot()
+	cfg := readScoopConfigForRoot(root)
+	return s.listApps(root, cfg, newQueryCache(), matchName)
+}
+
+func (s *Scoop) listApps(root string, cfg map[string]any, cache *queryCache, matchName func(string) bool) ([]InstalledApp, error) {
 	opts := statusOptionsFromConfig(cfg)
 	type appTask struct {
 		name    string
@@ -71,15 +77,18 @@ func (s *Scoop) listApps(root string, cfg map[string]any, cache *queryCache) ([]
 			}
 			return nil, fmt.Errorf("读取 apps 目录 %s 失败: %w", d.path, err)
 		}
-		var names []string
 		for _, e := range entries {
-			if e.IsDir() && !strings.EqualFold(e.Name(), "scoop") {
-				names = append(names, e.Name())
+			if strings.EqualFold(e.Name(), "scoop") || (matchName != nil && !matchName(e.Name())) {
+				continue
 			}
-		}
-		slices.Sort(names)
-		for _, name := range names {
-			tasks = append(tasks, appTask{name: name, appsDir: d.path, global: d.global})
+			isDir := e.IsDir()
+			if !isDir && e.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
+				fi, err := localStat(filepath.Join(d.path, e.Name()))
+				isDir = err == nil && fi.IsDir()
+			}
+			if isDir {
+				tasks = append(tasks, appTask{name: e.Name(), appsDir: d.path, global: d.global})
+			}
 		}
 	}
 	if len(tasks) == 0 {
@@ -199,10 +208,19 @@ func appDirs(root string, cfg map[string]any) []appDir {
 func (s *Scoop) readInstalledApp(root, name, appsDir string, global bool, opts statusOptions, cache *queryCache) InstalledApp {
 	appDir := filepath.Join(appsDir, name)
 	currentDir := filepath.Join(appDir, "current")
-	_, curErr := localStat(currentDir)
-	hasCurrent := opts.noJunction || curErr == nil
+	var current fs.FileInfo
+	hasCurrent := opts.noJunction
+	if !opts.noJunction {
+		var err error
+		current, err = localStat(currentDir)
+		hasCurrent = err == nil
+	}
 	version := detectInstalledVersion(appDir, opts.noJunction)
-	info, infoPath, infoErr := readAppInstallInfo(appDir, version)
+	info, updated, infoErr := readAppInstallInfo(appDir, version)
+	if opts.noJunction && updated.IsZero() {
+		// Only use current as a timestamp fallback in NO_JUNCTION mode.
+		current, _ = localStat(currentDir)
+	}
 	if infoErr == nil && info.bucket == "" && info.url == "" {
 		infoErr = fmt.Errorf("%w: 软件 %s 缺少 bucket 或 url", ErrNoInstallInfo, name)
 	}
@@ -212,7 +230,7 @@ func (s *Scoop) readInstalledApp(root, name, appsDir string, global bool, opts s
 		Version: version,
 		Global:  global,
 		Failed:  !(hasCurrent && version != ""),
-		Updated: installUpdatedTime(appDir, currentDir, infoPath),
+		Updated: installUpdatedTime(appDir, current, updated),
 		InfoErr: infoErr,
 	}
 	if infoErr == nil {
@@ -251,14 +269,12 @@ func displaySource(root, app, bucket, url string) string {
 	return url
 }
 
-func installUpdatedTime(appDir, currentDir, infoPath string) time.Time {
-	if infoPath != "" {
-		if fi, err := localStat(infoPath); err == nil && !fi.IsDir() {
-			return fi.ModTime()
-		}
+func installUpdatedTime(appDir string, current fs.FileInfo, updated time.Time) time.Time {
+	if !updated.IsZero() {
+		return updated
 	}
-	if fi, err := localStat(currentDir); err == nil {
-		return fi.ModTime()
+	if current != nil {
+		return current.ModTime()
 	}
 	if fi, err := localStat(appDir); err == nil {
 		return fi.ModTime()
@@ -266,19 +282,16 @@ func installUpdatedTime(appDir, currentDir, infoPath string) time.Time {
 	return time.Time{}
 }
 
-func readAppInstallInfo(appDir, version string) (statusInstallInfo, string, error) {
-	var dirs []string
+func readAppInstallInfo(appDir, version string) (statusInstallInfo, time.Time, error) {
+	dirs := make([]string, 0, 2)
 	if version != "" {
 		dirs = append(dirs, filepath.Join(appDir, version))
 	}
-	dirs = append(dirs, filepath.Join(appDir, "current"))
-	seen := map[string]bool{}
+	current := filepath.Join(appDir, "current")
+	if len(dirs) == 0 || dirs[0] != current {
+		dirs = append(dirs, current)
+	}
 	for _, dir := range dirs {
-		clean := filepath.Clean(dir)
-		if seen[clean] {
-			continue
-		}
-		seen[clean] = true
 		for _, name := range []string{"scoop-install.json", "install.json"} {
 			p := filepath.Join(dir, name)
 			fi, err := localStat(p)
@@ -286,18 +299,19 @@ func readAppInstallInfo(appDir, version string) (statusInstallInfo, string, erro
 				if errors.Is(err, fs.ErrNotExist) {
 					continue
 				}
-				return statusInstallInfo{}, p, fmt.Errorf("读取安装元数据 %s 失败: %w", p, err)
+				return statusInstallInfo{}, time.Time{}, fmt.Errorf("读取安装元数据 %s 失败: %w", p, err)
 			}
 			if fi.IsDir() {
-				return statusInstallInfo{}, p, fmt.Errorf("读取安装元数据 %s 失败: 不是文件", p)
+				return statusInstallInfo{}, time.Time{}, fmt.Errorf("读取安装元数据 %s 失败: 不是文件", p)
 			}
+			updated := fi.ModTime()
 			data, err := localReadFile(p)
 			if err != nil {
-				return statusInstallInfo{}, p, fmt.Errorf("读取安装元数据 %s 失败: %w", p, err)
+				return statusInstallInfo{}, updated, fmt.Errorf("读取安装元数据 %s 失败: %w", p, err)
 			}
-			trimmed := bytes.TrimSpace(stripBOM(data))
+			trimmed := bytes.TrimSpace(manifest.JSONText(data))
 			if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-				return statusInstallInfo{}, p, fmt.Errorf("解析安装元数据 %s 失败: 空或 null", p)
+				return statusInstallInfo{}, updated, fmt.Errorf("解析安装元数据 %s 失败: 空或 null", p)
 			}
 			var raw struct {
 				Bucket       string `json:"bucket"`
@@ -306,17 +320,17 @@ func readAppInstallInfo(appDir, version string) (statusInstallInfo, string, erro
 				Hold         bool   `json:"hold"`
 			}
 			if err := json.Unmarshal(trimmed, &raw); err != nil {
-				return statusInstallInfo{}, p, fmt.Errorf("解析安装元数据 %s 失败: %w", p, err)
+				return statusInstallInfo{}, updated, fmt.Errorf("解析安装元数据 %s 失败: %w", p, err)
 			}
 			return statusInstallInfo{
 				bucket:       raw.Bucket,
 				url:          raw.URL,
 				architecture: raw.Architecture,
 				hold:         raw.Hold,
-			}, p, nil
+			}, updated, nil
 		}
 	}
-	return statusInstallInfo{}, "", fmt.Errorf("%w: %s", ErrNoInstallInfo, appDir)
+	return statusInstallInfo{}, time.Time{}, fmt.Errorf("%w: %s", ErrNoInstallInfo, appDir)
 }
 
 func detectInstalledVersion(appDir string, noJunction bool) string {
@@ -349,7 +363,7 @@ func manifestVersion(path string) string {
 	var m struct {
 		Version string `json:"version"`
 	}
-	if json.Unmarshal(stripBOM(data), &m) != nil {
+	if json.Unmarshal(manifest.JSONText(data), &m) != nil {
 		return ""
 	}
 	return m.Version
@@ -373,23 +387,35 @@ func installedVersionFallbackChecked(appDir string) (string, error) {
 		}
 		return "", fmt.Errorf("读取软件目录 %s 失败: %w", appDir, err)
 	}
-	type versionDir struct {
-		name string
-		mod  time.Time
-	}
-	var vers []versionDir
+	var latest string
+	var latestModTime time.Time
 	var firstErr error
 	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
 		name := e.Name()
 		if strings.EqualFold(name, "current") || isOldBackupDir(name) {
 			continue
 		}
+		if !e.IsDir() && e.Type()&(fs.ModeSymlink|fs.ModeIrregular) == 0 {
+			continue
+		}
+		versionDir := filepath.Join(appDir, name)
+		if !e.IsDir() {
+			// Scoop's install metadata glob also accepts version directories
+			// exposed through junctions or symbolic links.
+			fi, err := localStat(versionDir)
+			if err != nil {
+				if firstErr == nil && !errors.Is(err, fs.ErrNotExist) {
+					firstErr = fmt.Errorf("读取版本目录 %s 失败: %w", versionDir, err)
+				}
+				continue
+			}
+			if !fi.IsDir() {
+				continue
+			}
+		}
 		var newest time.Time
 		for _, f := range []string{"scoop-install.json", "install.json"} {
-			p := filepath.Join(appDir, name, f)
+			p := filepath.Join(versionDir, f)
 			fi, err := localStat(p)
 			if err != nil {
 				if errors.Is(err, fs.ErrNotExist) {
@@ -407,18 +433,11 @@ func installedVersionFallbackChecked(appDir string) (string, error) {
 		if newest.IsZero() {
 			continue
 		}
-		vers = append(vers, versionDir{name: name, mod: newest})
-	}
-	if len(vers) == 0 {
-		return "", firstErr
-	}
-	slices.SortStableFunc(vers, func(a, b versionDir) int {
-		if c := a.mod.Compare(b.mod); c != 0 {
-			return c
+		if newest.After(latestModTime) || (newest.Equal(latestModTime) && name > latest) {
+			latest, latestModTime = name, newest
 		}
-		return strings.Compare(a.name, b.name)
-	})
-	return vers[len(vers)-1].name, firstErr
+	}
+	return latest, firstErr
 }
 
 func isOldBackupDir(name string) bool {

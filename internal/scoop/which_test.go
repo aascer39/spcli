@@ -2,6 +2,7 @@ package scoop
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,6 +24,40 @@ func whichFixture(t *testing.T) (root, global, userShims, globalShims string) {
 		t.Fatal(err)
 	}
 	return root, global, userShims, globalShims
+}
+
+func BenchmarkWhichPathLookup(b *testing.B) {
+	dir := b.TempDir()
+	b.Setenv("PATH", dir)
+	b.Setenv("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+	for i := range 1500 {
+		writeFile(b, filepath.Join(dir, fmt.Sprintf("tool-%04d.exe", i)), "")
+	}
+	want := filepath.Join(dir, "zz-target.exe")
+	writeFile(b, want, "")
+	b.ReportAllocs()
+	for b.Loop() {
+		if path, ok := findCommandOnPath("zz-target"); !ok || path != want {
+			b.Fatalf("PATH lookup = %q, %v, want %q", path, ok, want)
+		}
+	}
+}
+
+func TestWhichExplicitShellShim(t *testing.T) {
+	root, _, shims, _ := whichFixture(t)
+	target := filepath.Join(root, "apps", "tool", "current", "tool.cmd")
+	writeFile(t, target, "@echo off")
+	shim := filepath.Join(shims, "tool")
+	writeFile(t, shim, "#!/bin/sh\r\n# "+target+"\r\nexit 1\r\n")
+	s := &Scoop{Root: root}
+	got, err := s.Which(shim)
+	if err != nil || got.Path != target || got.Shim != shim || got.Kind != "shim" {
+		t.Fatalf("Which = %+v, %v; want shell shim targeting %s", got, err, target)
+	}
+	writeFile(t, shim, "#!/bin/sh\nexit 1\n# "+target+"\n")
+	if _, err = s.Which(shim); !errors.Is(err, ErrCommandNotFound) {
+		t.Fatalf("Which with only a body comment returned %v", err)
+	}
 }
 
 func TestWhichShimFormatsAndCase(t *testing.T) {

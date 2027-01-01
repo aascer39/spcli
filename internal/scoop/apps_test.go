@@ -428,6 +428,50 @@ func TestStatusNullAndMalformedManifestsUnknown(t *testing.T) {
 	}
 }
 
+func TestListAndStatusIncludeLinkedAppDirectory(t *testing.T) {
+	isolateScoopEnv(t)
+	root := t.TempDir()
+	target := filepath.Join(t.TempDir(), "linked-app")
+	writeFile(t, filepath.Join(target, "current", "scoop-manifest.json"), `{"version":"1.0"}`)
+	writeFile(t, filepath.Join(target, "1.0", "scoop-install.json"), `{"bucket":"main"}`)
+	writeFile(t, filepath.Join(root, "buckets", "main", "bucket", "linked-app.json"), `{"version":"2.0"}`)
+	makeDirLink(t, filepath.Join(root, "apps", "linked-app"), target)
+	s := &Scoop{Root: root}
+	apps, err := s.ListApps()
+	if err != nil || len(apps) != 1 || apps[0].Name != "linked-app" || apps[0].Version != "1.0" {
+		t.Fatalf("ListApps = %+v, %v", apps, err)
+	}
+	statuses, err := s.ListStatuses(StatusOptions{Offline: true})
+	if err != nil || len(statuses) != 1 || !statuses[0].Outdated || statuses[0].LatestVersion != "2.0" {
+		t.Fatalf("ListStatuses = %+v, %v", statuses, err)
+	}
+}
+
+func TestStatusSharesManifestDownloadWithinQuery(t *testing.T) {
+	isolateScoopEnv(t)
+	root := t.TempDir()
+	var requests atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintf(w, `{"version":%q}`, fmt.Sprint(requests.Add(1)+1))
+	}))
+	defer server.Close()
+	for _, name := range []string{"first", "second"} {
+		dir := filepath.Join(root, "apps", name)
+		writeFile(t, filepath.Join(dir, "current", "scoop-manifest.json"), `{"version":"1"}`)
+		writeFile(t, filepath.Join(dir, "1", "scoop-install.json"), fmt.Sprintf(`{"url":%q}`, server.URL))
+	}
+	s := &Scoop{Root: root}
+	for _, version := range []string{"2", "3"} {
+		statuses, err := s.ListStatuses(StatusOptions{})
+		if err != nil || len(statuses) != 2 || statuses[0].LatestVersion != version || statuses[1].LatestVersion != version {
+			t.Fatalf("ListStatuses = %+v, %v, want both apps at version %s", statuses, err, version)
+		}
+	}
+	if got := requests.Load(); got != 2 {
+		t.Errorf("HTTP requests = %d, want one per query", got)
+	}
+}
+
 func TestStatusRemoteManifestOfflineAndFailure(t *testing.T) {
 	isolateScoopEnv(t)
 	root := t.TempDir()
@@ -580,6 +624,45 @@ func TestStatusUNCPathUsesFileReaderNeverHTTP(t *testing.T) {
 	}
 	if u := byName["unc2"]; !u.Unknown || u.Error == "" || u.Removed || u.Outdated {
 		t.Errorf("online unc2 = %+v, want unknown + error", u)
+	}
+}
+
+func TestExtendedLocalWindowsPathsWorkOffline(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("requires Windows drive paths")
+	}
+	isolateScoopEnv(t)
+	root := t.TempDir()
+	if len(filepath.VolumeName(root)) != 2 {
+		t.Skip("requires a local drive for fixtures")
+	}
+	installUNCSpy(t)
+	longRoot := `\\?\` + root
+	for _, path := range []string{`\\?\UNC\spcli-unc\share`, `\\.\PhysicalDrive0`, `\\?\C:relative`} {
+		if !IsUNCPath(path) {
+			t.Errorf("IsUNCPath(%q) = false; want conservative UNC handling", path)
+		}
+	}
+
+	// Make the manifest path genuinely longer than MAX_PATH.
+	manifestPath := filepath.Join(longRoot, "workspace", strings.Repeat("a", 100), strings.Repeat("b", 100), strings.Repeat("c", 70), "tool.json")
+	writeFile(t, manifestPath, `{"version":"2.0","description":"long local manifest"}`)
+	tool := filepath.Join(root, "apps", "tool")
+	writeFile(t, filepath.Join(tool, "current", "scoop-manifest.json"), `{"version":"1.0"}`)
+	writeFile(t, filepath.Join(tool, "1.0", "scoop-install.json"), fmt.Sprintf(`{"url":%q}`, manifestPath))
+	writeFile(t, filepath.Join(root, "buckets", "main", "bucket", "tool.json"), `{"version":"3.0"}`)
+
+	s := &Scoop{Root: longRoot}
+	info := s.Info("tool")
+	if !info.Installed || info.ManifestStatus != "ok" || info.ManifestVersion != "2.0" || info.ManifestPath != manifestPath {
+		t.Errorf("Info = %+v, want installed tool with extended local manifest version 2.0", info)
+	}
+	statuses, err := s.ListStatuses(StatusOptions{Offline: true})
+	if err != nil || len(statuses) != 1 || statuses[0].Unknown || !statuses[0].Outdated || statuses[0].LatestVersion != "2.0" {
+		t.Errorf("offline statuses = %+v, %v; want update to 2.0", statuses, err)
+	}
+	if matches := s.Search("tool", "main"); len(matches) != 1 || matches[0].Version != "3.0" {
+		t.Errorf("Search = %+v, want bucket manifest version 3.0", matches)
 	}
 }
 

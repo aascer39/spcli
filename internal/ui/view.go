@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"bufio"
 	"fmt"
 	"io"
 	"os"
@@ -151,20 +152,32 @@ func runeCells(r rune) int {
 }
 
 func wrap(s string, limit int) []string {
-	if limit <= 0 {
+	if limit <= 0 || s == "" {
 		return []string{s}
 	}
 	var lines []string
-	start, occupied := 0, 0
-	for i, r := range s {
-		n := runeCells(r)
-		if occupied+n > limit && i > start {
-			lines = append(lines, s[start:i])
-			start, occupied = i, 0
+	for s != "" {
+		occupied, space := 0, 0
+		end, next := len(s), len(s)
+		for i, r := range s {
+			if r == ' ' && i > 0 && s[i-1] != ' ' {
+				space = i
+			}
+			n := runeCells(r)
+			if occupied+n > limit && i > 0 {
+				end, next = i, i
+				if space > 0 {
+					end = space
+					next = len(s) - len(strings.TrimLeft(s[space:], " "))
+				}
+				break
+			}
+			occupied += n
 		}
-		occupied += n
+		lines = append(lines, s[:end])
+		s = s[next:]
 	}
-	return append(lines, s[start:])
+	return lines
 }
 
 // Human-facing labels are localized only on the terminal. Existing text
@@ -209,6 +222,15 @@ func (v View) Table(title string, headers []string, rows [][]string) {
 		v.Empty("暂无记录")
 		return
 	}
+	// One table may contain hundreds of rows or wrapped lines. Write in
+	// chunks so redirected output does not issue a system call per line.
+	buffer := bufio.NewWriter(v.out)
+	defer buffer.Flush()
+	v.out = buffer
+	if v.columns == 0 && !v.color {
+		writePlainTable(buffer, headers, rows)
+		return
+	}
 	titles := make([]string, len(headers))
 	for i, h := range headers {
 		titles[i] = v.label(h)
@@ -220,6 +242,7 @@ func (v View) Table(title string, headers []string, rows [][]string) {
 		minimum += widths[i]
 	}
 	if v.columns > 0 && (minimum > v.columns || v.columns < 48) {
+		v = v.WithLabels(headers)
 		for i, row := range rows {
 			if i > 0 {
 				fmt.Fprintln(v.out)
@@ -272,6 +295,38 @@ func (v View) Table(title string, headers []string, rows [][]string) {
 	}
 	for _, row := range rows {
 		v.row(headers, row, widths, false)
+	}
+}
+
+func writePlainTable(out *bufio.Writer, headers []string, rows [][]string) {
+	widths := make([]int, len(headers))
+	for i, h := range headers {
+		widths[i] = cells(h)
+	}
+	for _, row := range rows {
+		for i, value := range row[:min(len(row), len(widths))] {
+			// Replacing a control character with a space preserves its width.
+			widths[i] = max(widths[i], cells(value))
+		}
+	}
+	write := func(row []string) {
+		var line strings.Builder
+		for i, value := range row[:min(len(row), len(widths))] {
+			if i > 0 {
+				line.WriteString("  ")
+			}
+			text := plain(value)
+			line.WriteString(text)
+			if i+1 < len(row) {
+				line.WriteString(strings.Repeat(" ", widths[i]-cells(text)))
+			}
+		}
+		out.WriteString(strings.TrimRight(line.String(), " "))
+		out.WriteByte('\n')
+	}
+	write(headers)
+	for _, row := range rows {
+		write(row)
 	}
 }
 

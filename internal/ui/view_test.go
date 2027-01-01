@@ -2,7 +2,10 @@ package ui
 
 import (
 	"bytes"
+	"os"
 	"regexp"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -12,6 +15,51 @@ func TestDisplayCells(t *testing.T) {
 		if got := cells(s); got != want {
 			t.Errorf("%q: width %d want %d", s, got, want)
 		}
+	}
+}
+
+func TestWrapPreservesWordsWhenTheyFit(t *testing.T) {
+	if got := wrap("The portable tool supports 中文", 14); !slices.Equal(got, []string{"The portable", "tool supports", "中文"}) {
+		t.Fatalf("wrapped prose = %q", got)
+	}
+	if got := wrap("D:/Scoop/apps/example", 8); strings.Join(got, "") != "D:/Scoop/apps/example" || len(got) != 3 {
+		t.Fatalf("wrapped path = %q", got)
+	}
+}
+
+type tableOutput struct {
+	bytes.Buffer
+	writes int
+}
+
+func (w *tableOutput) Write(p []byte) (int, error) {
+	w.writes++
+	return w.Buffer.Write(p)
+}
+
+func TestRedirectedTableBatchesPlainRows(t *testing.T) {
+	out := &tableOutput{}
+	rows := make([][]string, 200)
+	for i := range rows {
+		rows[i] = []string{"工具", "1.0", "one\ttwo"}
+	}
+	View{out: out}.Table("软件", []string{"Name", "Version", "Description"}, rows)
+	if out.writes > 2 || strings.Count(out.String(), "工具  1.0      one two\n") != len(rows) {
+		t.Fatalf("writes = %d, output begins %q", out.writes, out.String()[:min(out.Len(), 80)])
+	}
+}
+
+func TestWindowsNullIsNotAConsole(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("uses the Windows NUL device")
+	}
+	f, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if IsTerminal(f) || terminalSupportsANSI(f) || New(f, false).columns != 0 {
+		t.Fatal("NUL should use redirected output")
 	}
 }
 

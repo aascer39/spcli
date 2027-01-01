@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -26,6 +27,16 @@ func TestStatusFoldKeyMatchesEqualFold(t *testing.T) {
 	}
 	if foldKey("abc") == foldKey("abd") {
 		t.Error("foldKey collapsed distinct names")
+	}
+}
+
+func BenchmarkStatusFoldKey(b *testing.B) {
+	names := []string{"llvm-extra.json", "powershell-preview.json", "Git-LFS.JSON", "Tool-\u212a.json", "test-\u017f.json"}
+	b.ReportAllocs()
+	for b.Loop() {
+		for _, name := range names {
+			foldKey(name)
+		}
 	}
 }
 
@@ -241,10 +252,10 @@ func TestListAppsCachedMissingDeprecatedDirectory(t *testing.T) {
 		writeFile(t, filepath.Join(root, "apps", name, "current", "scoop-manifest.json"), `{"version":"1.0"}`)
 		writeFile(t, filepath.Join(root, "apps", name, "1.0", "scoop-install.json"), `{"bucket":"main"}`)
 	}
-	origStat := localStat
-	t.Cleanup(func() { localStat = origStat })
+	origStat := localLstat
+	t.Cleanup(func() { localLstat = origStat })
 	var stats atomic.Int64
-	localStat = func(path string) (os.FileInfo, error) {
+	localLstat = func(path string) (os.FileInfo, error) {
 		if samePath(path, depDir) {
 			stats.Add(1)
 		}
@@ -262,6 +273,24 @@ func TestListAppsCachedMissingDeprecatedDirectory(t *testing.T) {
 	}
 	if got := stats.Load(); got != 2 {
 		t.Fatalf("deprecated dir stats after second query = %d, want 2 (new query cache)", got)
+	}
+}
+
+func TestDeprecatedManifestsInLinkedDirectory(t *testing.T) {
+	isolateScoopEnv(t)
+	root, target := t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(target, "nested", "linked-app.JSON"), `{"version":"1.0"}`)
+	makeDirLink(t, filepath.Join(root, "buckets", "main", "deprecated"), target)
+	writeFile(t, filepath.Join(root, "apps", "linked-app", "current", "scoop-manifest.json"), `{"version":"1.0"}`)
+	writeFile(t, filepath.Join(root, "apps", "linked-app", "1.0", "scoop-install.json"), `{"bucket":"main"}`)
+	s := &Scoop{Root: root}
+	apps, err := s.ListApps()
+	if err != nil || len(apps) != 1 || !apps[0].Deprecated {
+		t.Fatalf("ListApps = %+v, %v, want a deprecated app", apps, err)
+	}
+	statuses, err := s.ListStatuses(StatusOptions{Offline: true})
+	if err != nil || len(statuses) != 1 || !statuses[0].Deprecated || !statuses[0].Removed {
+		t.Fatalf("ListStatuses = %+v, %v, want deprecated and removed from active manifests", statuses, err)
 	}
 }
 
@@ -429,6 +458,14 @@ func TestQueryCacheSharesResultAndError(t *testing.T) {
 
 func withWalkErrorAt(t *testing.T, walkRoot, errorPath string) {
 	t.Helper()
+	origReadDir := localReadDir
+	t.Cleanup(func() { localReadDir = origReadDir })
+	localReadDir = func(path string) ([]os.DirEntry, error) {
+		if samePath(path, errorPath) {
+			return nil, fs.ErrPermission
+		}
+		return origReadDir(path)
+	}
 	origWalk := localWalkDir
 	t.Cleanup(func() { localWalkDir = origWalk })
 	localWalkDir = func(root string, fn fs.WalkDirFunc) error {
@@ -480,6 +517,151 @@ func buildBenchScoop(b *testing.B, nested bool) *Scoop {
 	return &Scoop{Root: root}
 }
 
+func TestNameFilterSkipsAppMetadataButKeepsDependencies(t *testing.T) {
+	isolateScoopEnv(t)
+	root := t.TempDir()
+	for _, name := range []string{"selected", "dependency", "unrelated"} {
+		dir := filepath.Join(root, "apps", name)
+		writeFile(t, filepath.Join(dir, "current", "scoop-manifest.json"), `{"version":"1"}`)
+		writeFile(t, filepath.Join(dir, "1", "scoop-install.json"), `{"bucket":"main"}`)
+	}
+	writeFile(t, filepath.Join(root, "buckets", "main", "bucket", "selected.json"), `{"version":"2","depends":"dependency"}`)
+
+	unrelated := filepath.Join(root, "apps", "unrelated") + string(filepath.Separator)
+	dependencyInfo := filepath.Join(root, "apps", "dependency", "1", "scoop-install.json")
+	original := localReadFile
+	t.Cleanup(func() { localReadFile = original })
+	localReadFile = func(path string) ([]byte, error) {
+		if strings.HasPrefix(path, unrelated) || path == dependencyInfo {
+			t.Errorf("unexpected metadata read: %s", path)
+		}
+		return original(path)
+	}
+	s := &Scoop{Root: root}
+	match := func(name string) bool { return name == "selected" }
+	apps, err := s.ListAppsMatching(match)
+	if err != nil || len(apps) != 1 || apps[0].Name != "selected" {
+		t.Fatalf("ListAppsMatching = %+v, %v", apps, err)
+	}
+	statuses, err := s.ListStatuses(StatusOptions{Offline: true, MatchName: match})
+	if err != nil || len(statuses) != 1 || statuses[0].Name != "selected" || !statuses[0].Outdated || len(statuses[0].MissingDeps) != 0 {
+		t.Fatalf("filtered status = %+v, %v", statuses, err)
+	}
+}
+
+func TestStatusReusesDiscoveredDependencyVersion(t *testing.T) {
+	isolateScoopEnv(t)
+	root, global := t.TempDir(), t.TempDir()
+	t.Setenv("SCOOP_GLOBAL", global)
+	depManifest := filepath.Join(global, "apps", "dependency", "current", "scoop-manifest.json")
+	writeFile(t, depManifest, `{"version":"2"}`)
+	// An app with a known version satisfies a dependency even if its source
+	// metadata cannot be read. The qualifier does not pin the installed version.
+	appDir := filepath.Join(root, "apps", "consumer")
+	writeFile(t, filepath.Join(appDir, "current", "scoop-manifest.json"), `{"version":"1"}`)
+	writeFile(t, filepath.Join(appDir, "1", "scoop-install.json"), `{"bucket":"main"}`)
+	writeFile(t, filepath.Join(root, "buckets", "main", "bucket", "consumer.json"),
+		`{"version":"2","depends":["other/dependency@1","missing"]}`)
+
+	var reads atomic.Int64
+	original := localReadFile
+	t.Cleanup(func() { localReadFile = original })
+	localReadFile = func(path string) ([]byte, error) {
+		if path == depManifest {
+			reads.Add(1)
+		}
+		return original(path)
+	}
+	s := &Scoop{Root: root}
+	statuses, err := s.ListStatuses(StatusOptions{Offline: true})
+	if err != nil || len(statuses) != 2 || statuses[0].Name != "consumer" ||
+		len(statuses[0].MissingDeps) != 1 || statuses[0].MissingDeps[0] != "missing" {
+		t.Fatalf("statuses = %+v, %v", statuses, err)
+	}
+	if got := reads.Load(); got != 1 {
+		t.Errorf("installed dependency manifest read %d times, want 1", got)
+	}
+}
+
+func TestNoJunctionSelectsLinkedVersionByMetadataTime(t *testing.T) {
+	isolateScoopEnv(t)
+	root, linked := t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(root, "config.json"), `{"no_junction":true}`)
+	appDir := filepath.Join(root, "apps", "tool")
+	older := filepath.Join(appDir, "2.0", "scoop-install.json")
+	newer := filepath.Join(linked, "install.json")
+	writeFile(t, older, `{"bucket":"main"}`)
+	writeFile(t, newer, `{"bucket":"extras"}`)
+	updated := time.Now().Truncate(time.Second)
+	for path, when := range map[string]time.Time{older: updated.Add(-time.Hour), newer: updated} {
+		if err := os.Chtimes(path, when, when); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantPath := filepath.Join(appDir, "1.0")
+	makeDirLink(t, wantPath, linked)
+
+	original := localStat
+	t.Cleanup(func() { localStat = original })
+	localStat = func(path string) (os.FileInfo, error) {
+		if path == filepath.Join(appDir, "current") {
+			t.Errorf("unexpected current probe for NO_JUNCTION app with install metadata")
+		}
+		return original(path)
+	}
+	s := &Scoop{Root: root}
+	prefix, err := s.Prefix("tool")
+	if err != nil || prefix.Path != wantPath {
+		t.Fatalf("Prefix = %+v, %v; want %s", prefix, err, wantPath)
+	}
+	apps, err := s.ListApps()
+	if err != nil || len(apps) != 1 || apps[0].Version != "1.0" || apps[0].Bucket != "extras" ||
+		apps[0].Failed || !apps[0].Updated.Equal(updated) {
+		t.Fatalf("ListApps = %+v, %v; want linked 1.0 from extras updated at %v", apps, err, updated)
+	}
+}
+
+func TestStatusSharesLocalAndGlobalBucketManifest(t *testing.T) {
+	isolateScoopEnv(t)
+	root, global := t.TempDir(), t.TempDir()
+	t.Setenv("SCOOP_GLOBAL", global)
+	path := filepath.Join(root, "buckets", "main", "bucket", "tool.json")
+	writeFile(t, path, `{"version":"2","depends":"missing"}`)
+	for _, fixture := range []struct{ dir, version string }{{root, "1"}, {global, "2"}} {
+		dir := filepath.Join(fixture.dir, "apps", "tool")
+		writeFile(t, filepath.Join(dir, "current", "scoop-manifest.json"), fmt.Sprintf(`{"version":%q}`, fixture.version))
+		writeFile(t, filepath.Join(dir, fixture.version, "scoop-install.json"), `{"bucket":"main"}`)
+	}
+
+	var reads atomic.Int64
+	original := localReadFile
+	t.Cleanup(func() { localReadFile = original })
+	localReadFile = func(p string) ([]byte, error) {
+		if p == path {
+			reads.Add(1)
+		}
+		return original(p)
+	}
+	s := &Scoop{Root: root}
+	statuses, err := s.ListStatuses(StatusOptions{Offline: true})
+	if err != nil || len(statuses) != 2 || !statuses[0].Outdated || statuses[1].Outdated ||
+		len(statuses[0].MissingDeps) != 1 || len(statuses[1].MissingDeps) != 1 || reads.Load() != 1 {
+		t.Fatalf("statuses = %+v, %v after %d reads, want both scopes and one manifest read", statuses, err, reads.Load())
+	}
+	writeFile(t, path, `{"version":"3"}`)
+	statuses, err = s.ListStatuses(StatusOptions{Offline: true})
+	if err != nil || len(statuses) != 2 || statuses[0].LatestVersion != "3" ||
+		statuses[1].LatestVersion != "3" || reads.Load() != 2 {
+		t.Fatalf("second query statuses = %+v, %v after %d reads, want fresh manifest version 3", statuses, err, reads.Load())
+	}
+	writeFile(t, filepath.Join(global, "apps", "tool", "2", "scoop-install.json"), `{"bucket":"extras"}`)
+	writeFile(t, filepath.Join(root, "buckets", "extras", "bucket", "tool.json"), `{"version":"4"}`)
+	statuses, err = s.ListStatuses(StatusOptions{Offline: true})
+	if err != nil || len(statuses) != 2 || statuses[0].LatestVersion != "3" || statuses[1].LatestVersion != "4" {
+		t.Fatalf("statuses with distinct buckets = %+v, %v; want local 3 and global 4", statuses, err)
+	}
+}
+
 func BenchmarkListApps(b *testing.B) {
 	for _, tc := range []struct {
 		name   string
@@ -502,6 +684,32 @@ func BenchmarkListApps(b *testing.B) {
 			}
 		})
 	}
+	b.Run("no-junction", func(b *testing.B) {
+		sc := buildBenchScoop(b, false)
+		writeFile(b, filepath.Join(sc.Root, "config.json"), `{"no_junction":true}`)
+		for i := range 80 {
+			dir := filepath.Join(sc.Root, "apps", fmt.Sprintf("tool%04d", i))
+			writeFile(b, filepath.Join(dir, "0.9", "install.json"), `{"bucket":"main"}`)
+		}
+		b.ReportAllocs()
+		for b.Loop() {
+			apps, err := sc.ListApps()
+			if err != nil || len(apps) != 80 || apps[0].Version == "" || apps[0].Failed {
+				b.Fatalf("ListApps = %d apps, %v", len(apps), err)
+			}
+		}
+	})
+	b.Run("one-match", func(b *testing.B) {
+		sc := buildBenchScoop(b, false)
+		match := func(name string) bool { return name == "tool0001" }
+		b.ReportAllocs()
+		for b.Loop() {
+			apps, err := sc.ListAppsMatching(match)
+			if err != nil || len(apps) != 1 {
+				b.Fatalf("ListAppsMatching = %d apps, %v", len(apps), err)
+			}
+		}
+	})
 }
 
 func BenchmarkListStatuses(b *testing.B) {
@@ -526,4 +734,37 @@ func BenchmarkListStatuses(b *testing.B) {
 			}
 		})
 	}
+	b.Run("installed-dependencies", func(b *testing.B) {
+		sc := buildBenchScoop(b, false)
+		for i := range 80 {
+			path := filepath.Join(sc.Root, "buckets", "main", "bucket", fmt.Sprintf("tool%04d.json", i))
+			dep := fmt.Sprintf("main/tool%04d@2.0", (i+1)%80)
+			writeFile(b, path, fmt.Sprintf(`{"version":"2.0","depends":%q}`, dep))
+		}
+		b.ReportAllocs()
+		for b.Loop() {
+			statuses, err := sc.ListStatuses(StatusOptions{Offline: true})
+			if err != nil || len(statuses) != 80 || len(statuses[0].MissingDeps) != 0 {
+				b.Fatalf("unexpected status count or missing dependency: %d statuses, %v", len(statuses), err)
+			}
+		}
+	})
+	b.Run("shared-local-global-manifests", func(b *testing.B) {
+		sc := buildBenchScoop(b, false)
+		global := b.TempDir()
+		b.Setenv("SCOOP_GLOBAL", global)
+		for i := range 80 {
+			name := fmt.Sprintf("tool%04d", i)
+			dir := filepath.Join(global, "apps", name)
+			writeFile(b, filepath.Join(dir, "current", "scoop-manifest.json"), `{"version":"2.0"}`)
+			writeFile(b, filepath.Join(dir, "2.0", "scoop-install.json"), `{"bucket":"main"}`)
+		}
+		b.ReportAllocs()
+		for b.Loop() {
+			statuses, err := sc.ListStatuses(StatusOptions{Offline: true})
+			if err != nil || len(statuses) != 160 || !statuses[0].Outdated || statuses[80].Outdated {
+				b.Fatalf("unexpected local/global status: %d statuses, %v", len(statuses), err)
+			}
+		}
+	})
 }

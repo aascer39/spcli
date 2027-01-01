@@ -14,8 +14,12 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
+
+	"github.com/aascer39/spcli/internal/manifest"
 )
 
 // AppStatus is the local status of one installed app, mirroring the fields
@@ -44,6 +48,9 @@ type AppStatus struct {
 type StatusOptions struct {
 	// Offline skips remote/UNC manifest reads and marks those apps unknown.
 	Offline bool
+	// MatchName filters apps before reading their metadata. Dependency checks
+	// still consider every installed app.
+	MatchName func(string) bool
 }
 
 type statusOptions struct {
@@ -53,11 +60,13 @@ type statusOptions struct {
 }
 
 type statusContext struct {
-	opts     statusOptions
-	offline  bool
-	appsDirs []string
-	proxy    string
-	cache    *queryCache
+	opts           statusOptions
+	offline        bool
+	appsDirs       []string
+	cache          *queryCache
+	remote         *statusRemoteManifests
+	installedNames func() map[string]struct{}
+	sharedBuckets  map[bucketManifestKey]func() parsedStatusManifest
 }
 
 func statusOptionsFromConfig(cfg map[string]any) statusOptions {
@@ -74,7 +83,7 @@ func (s *Scoop) ListStatuses(opts StatusOptions) ([]AppStatus, error) {
 	root := s.effectiveRoot()
 	cfg := readScoopConfigForRoot(root)
 	cache := newQueryCache()
-	apps, err := s.listApps(root, cfg, cache)
+	apps, err := s.listApps(root, cfg, cache, opts.MatchName)
 	if err != nil {
 		return nil, err
 	}
@@ -82,12 +91,27 @@ func (s *Scoop) ListStatuses(opts StatusOptions) ([]AppStatus, error) {
 	ctx := statusContext{
 		opts:    statusOptionsFromConfig(cfg),
 		offline: opts.Offline,
-		proxy:   proxyFromConfig(cfg, s.Runner),
 		cache:   cache,
+		installedNames: sync.OnceValue(func() map[string]struct{} {
+			names := make(map[string]struct{}, len(apps))
+			for _, app := range apps {
+				if app.Version != "" {
+					names[app.Name] = struct{}{}
+				}
+			}
+			return names
+		}),
+	}
+	if !opts.Offline {
+		ctx.remote = newStatusRemoteManifests(apps, proxyFromConfig(cfg, s.Runner))
+		if ctx.remote != nil {
+			defer ctx.remote.client.CloseIdleConnections()
+		}
 	}
 	for _, d := range dirs {
 		ctx.appsDirs = append(ctx.appsDirs, d.path)
 	}
+	ctx.sharedBuckets = s.shareBucketManifests(apps, cache)
 	out := make([]AppStatus, len(apps))
 	runParallel(len(apps), func(i int) {
 		out[i] = s.appStatus(apps[i], ctx)
@@ -165,30 +189,29 @@ func (s *Scoop) appStatus(app InstalledApp, ctx statusContext) AppStatus {
 		return st
 	}
 
-	manifestData, state, loadErr := s.loadStatusManifest(app, ctx)
-	switch state {
+	var manifest parsedStatusManifest
+	if load := ctx.sharedBuckets[bucketManifestKey{app.Bucket, app.Name}]; load != nil {
+		manifest = load()
+	} else {
+		manifest = parseLoadedStatusManifest(s.loadStatusManifest(app, ctx))
+	}
+	switch manifest.state {
 	case manifestMissing:
 		st.Removed = true
 	case manifestUnknown:
 		st.Unknown = true
-		if loadErr != nil {
-			st.Error = loadErr.Error()
+		if manifest.err != nil {
+			st.Error = manifest.err.Error()
 		}
 	case manifestError:
 		st.Unknown = true
-		if loadErr != nil {
-			st.Error = loadErr.Error()
+		if manifest.err != nil {
+			st.Error = manifest.err.Error()
 		} else {
 			st.Error = "读取清单失败"
 		}
 	default:
-		version, depends, err := parseStatusManifest(manifestData)
-		if err != nil {
-			st.Unknown = true
-			st.Error = err.Error()
-			break
-		}
-		st.LatestVersion = version
+		st.LatestVersion = manifest.version
 		if st.InstalledVersion != "" {
 			res := CompareVersions(st.InstalledVersion, st.LatestVersion, ctx.opts.updateNightly)
 			if ctx.opts.forceUpdate {
@@ -197,7 +220,7 @@ func (s *Scoop) appStatus(app InstalledApp, ctx statusContext) AppStatus {
 				st.Outdated = res > 0
 			}
 		}
-		for _, dep := range parseDepends(depends) {
+		for _, dep := range manifest.depends {
 			if !s.appInstalled(dep, ctx) {
 				st.MissingDeps = append(st.MissingDeps, dep)
 			}
@@ -206,8 +229,62 @@ func (s *Scoop) appStatus(app InstalledApp, ctx statusContext) AppStatus {
 	return st
 }
 
+type bucketManifestKey struct {
+	bucket string
+	app    string
+}
+
+type parsedStatusManifest struct {
+	version string
+	depends []string
+	state   manifestState
+	err     error
+}
+
+func parseLoadedStatusManifest(data []byte, state manifestState, err error) parsedStatusManifest {
+	if state != manifestOK {
+		return parsedStatusManifest{state: state, err: err}
+	}
+	version, depends, err := parseStatusManifest(data)
+	if err != nil {
+		return parsedStatusManifest{state: manifestError, err: err}
+	}
+	return parsedStatusManifest{version: version, depends: parseDepends(depends)}
+}
+
+// Share the read and parse only when local and global installs use the same
+// bucket manifest. Each scope still compares its own installed version.
+func (s *Scoop) shareBucketManifests(apps []InstalledApp, cache *queryCache) map[bucketManifestKey]func() parsedStatusManifest {
+	// listApps returns local entries followed by global entries.
+	if len(apps) < 2 || apps[0].Global || !apps[len(apps)-1].Global {
+		return nil
+	}
+	local := make(map[bucketManifestKey]struct{})
+	var shared map[bucketManifestKey]func() parsedStatusManifest
+	for _, app := range apps {
+		if app.Bucket == "" || app.InfoErr != nil {
+			continue
+		}
+		key := bucketManifestKey{app.Bucket, app.Name}
+		if !app.Global {
+			local[key] = struct{}{}
+			continue
+		}
+		if _, ok := local[key]; !ok {
+			continue
+		}
+		if shared == nil {
+			shared = make(map[bucketManifestKey]func() parsedStatusManifest)
+		}
+		shared[key] = sync.OnceValue(func() parsedStatusManifest {
+			return parseLoadedStatusManifest(s.loadBucketManifest(key.bucket, key.app, cache))
+		})
+	}
+	return shared
+}
+
 func parseStatusManifest(data []byte) (string, json.RawMessage, error) {
-	data = stripBOM(data)
+	data = manifest.JSONText(data)
 	var m *struct {
 		Version string          `json:"version"`
 		Depends json.RawMessage `json:"depends"`
@@ -256,7 +333,7 @@ func (s *Scoop) loadStatusManifest(app InstalledApp, ctx statusContext) ([]byte,
 			if ctx.offline {
 				return nil, manifestUnknown, nil
 			}
-			data, err := s.fetchManifestURL(app.URL, ctx.proxy)
+			data, err := ctx.remote.load(app.URL)
 			if err != nil {
 				return nil, manifestError, fmt.Errorf("读取远程清单失败: %w", err)
 			}
@@ -310,15 +387,57 @@ func isRemoteManifestURL(u string) bool {
 
 const maxManifestBytes = 4 << 20
 
-func (s *Scoop) fetchManifestURL(rawURL, proxy string) ([]byte, error) {
+// A status invocation shares connections and downloads for identical sources.
+// A later invocation creates a new snapshot so upstream changes are visible.
+type statusRemoteManifests struct {
+	client *http.Client
+	files  map[string]cacheEntry[[]byte]
+}
+
+func newStatusRemoteManifests(apps []InstalledApp, proxy string) *statusRemoteManifests {
+	var counts map[string]int
+	for _, app := range apps {
+		if app.InfoErr != nil || app.Bucket != "" || !isHTTPManifestURL(app.URL) {
+			continue
+		}
+		if counts == nil {
+			counts = make(map[string]int)
+		}
+		counts[app.URL]++
+	}
+	if len(counts) == 0 {
+		return nil
+	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxIdleConnsPerHost = 8
 	if proxy != "" {
 		if pu, err := url.Parse(proxy); err == nil {
 			tr.Proxy = http.ProxyURL(pu)
 		}
 	}
-	client := &http.Client{Timeout: 15 * time.Second, Transport: tr}
-	resp, err := client.Get(rawURL)
+	m := &statusRemoteManifests{
+		client: &http.Client{Timeout: 15 * time.Second, Transport: tr},
+		files:  make(map[string]cacheEntry[[]byte]),
+	}
+	for rawURL, count := range counts {
+		if count > 1 {
+			m.files[rawURL] = sync.OnceValues(func() ([]byte, error) {
+				return m.fetch(rawURL)
+			})
+		}
+	}
+	return m
+}
+
+func (m *statusRemoteManifests) load(rawURL string) ([]byte, error) {
+	if load := m.files[rawURL]; load != nil {
+		return load()
+	}
+	return m.fetch(rawURL)
+}
+
+func (m *statusRemoteManifests) fetch(rawURL string) ([]byte, error) {
+	resp, err := m.client.Get(rawURL)
 	if err != nil {
 		return nil, err
 	}
@@ -339,6 +458,12 @@ func (s *Scoop) fetchManifestURL(rawURL, proxy string) ([]byte, error) {
 func (s *Scoop) appInstalled(dep string, ctx statusContext) bool {
 	name := depAppName(dep)
 	if name == "" {
+		return true
+	}
+	// Version discovery already checked the selected local and global apps.
+	// Probe the filesystem for other names, since a filter can exclude an
+	// installed dependency and filesystem case rules can vary by directory.
+	if _, ok := ctx.installedNames()[name]; ok {
 		return true
 	}
 	check := func() bool {
@@ -396,11 +521,8 @@ func hasDeprecatedManifestCached(bucketDir, app string, cache *queryCache) bool 
 		return cache.deprecatedHas(bucketDir, name)
 	}
 	depDir := filepath.Join(bucketDir, "deprecated")
-	if st, err := localStat(depDir); err != nil || !st.IsDir() {
-		return false
-	}
 	found := false
-	_ = localWalkDir(depDir, func(_ string, d fs.DirEntry, err error) error {
+	_ = walkRootNoFollowLinks(depDir, func(_ string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
@@ -416,14 +538,11 @@ func hasDeprecatedManifestCached(bucketDir, app string, cache *queryCache) bool 
 func buildDeprecatedSet(bucketDir string) map[string]bool {
 	set := map[string]bool{}
 	depDir := filepath.Join(bucketDir, "deprecated")
-	if st, err := localStat(depDir); err != nil || !st.IsDir() {
-		return set
-	}
-	_ = localWalkDir(depDir, func(_ string, d fs.DirEntry, err error) error {
+	_ = walkRootNoFollowLinks(depDir, func(_ string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
-		if !d.IsDir() {
+		if !d.IsDir() && strings.EqualFold(filepath.Ext(d.Name()), ".json") {
 			set[foldKey(d.Name())] = true
 		}
 		return nil
@@ -432,9 +551,18 @@ func buildDeprecatedSet(bucketDir string) map[string]bool {
 }
 
 // foldKey maps a string to a canonical key for strings.EqualFold matching:
-// every rune is replaced by the smallest rune in its unicode.SimpleFold cycle.
-// U+017F (long s) must match ASCII s even though it lowercases to itself.
+// ASCII names use lowercase. For Unicode, pick the smallest rune in each
+// SimpleFold cycle, then lowercase any ASCII letter that this yields.
 func foldKey(s string) string {
+	for i := range len(s) {
+		if s[i] >= utf8.RuneSelf {
+			return foldUnicodeKey(s)
+		}
+	}
+	return strings.ToLower(s)
+}
+
+func foldUnicodeKey(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	for _, r := range s {
@@ -443,6 +571,9 @@ func foldKey(s string) string {
 			if f < minRune {
 				minRune = f
 			}
+		}
+		if minRune >= 'A' && minRune <= 'Z' {
+			minRune += 'a' - 'A'
 		}
 		b.WriteRune(minRune)
 	}
@@ -465,25 +596,28 @@ func (s *Scoop) findManifestFileCheckedCached(bucket, app string, cache *queryCa
 		return "", false, nil
 	}
 	name := sanitaryPath(app) + ".json"
-	if samePath(layout.manifestsDir, filepath.Join(layout.dir, "bucket")) {
-		if cand := filepath.Join(layout.manifestsDir, name); fileExists(cand) {
-			return cand, true, nil
-		}
-		p, err := findManifestInTreeCached(cache, layout.manifestsDir, "modern", name, map[string]bool{".git": true})
-		return p, p != "", err
-	}
-	// Legacy layout: manifests live in the bucket root. Prefer the direct file
-	// and avoid treating deprecated/ manifests as active.
-	if cand := filepath.Join(layout.dir, name); fileExists(cand) {
+	if cand := filepath.Join(layout.manifestsDir, name); fileExists(cand) {
 		return cand, true, nil
 	}
-	p, err := findManifestInTreeCached(cache, layout.dir, "legacy", name, map[string]bool{".git": true, "deprecated": true})
+	mode := "modern"
+	skip := map[string]bool{".git": true}
+	if layout.manifestsDir == layout.dir {
+		mode = "legacy"
+		skip["deprecated"] = true
+	}
+	p, err := findManifestInTreeCached(cache, layout.manifestsDir, mode, name, skip)
 	return p, p != "", err
 }
 
 func (s *Scoop) bucketLayout(bucket string, cache *queryCache) (bucketLayout, error) {
 	compute := func() (bucketLayout, error) {
 		dir := s.BucketDir(bucket)
+		modern := filepath.Join(dir, "bucket")
+		modernStat, modernErr := localStat(modern)
+		if modernErr == nil && modernStat.IsDir() {
+			// A reachable manifest directory also proves its bucket root exists.
+			return bucketLayout{dir: dir, manifestsDir: modern, exists: true}, nil
+		}
 		st, err := localStat(dir)
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
@@ -494,7 +628,7 @@ func (s *Scoop) bucketLayout(bucket string, cache *queryCache) (bucketLayout, er
 		if !st.IsDir() {
 			return bucketLayout{dir: dir}, nil
 		}
-		manifestsDir, err := s.manifestsDirChecked(bucket)
+		manifestsDir, err := resolveManifestsDir(dir, modern, modernStat, modernErr)
 		if err != nil {
 			return bucketLayout{dir: dir}, err
 		}
@@ -552,27 +686,43 @@ func buildManifestTree(root string, skip map[string]bool) (map[string]string, er
 }
 
 func findManifestInTree(root, name string, skip map[string]bool) (string, error) {
-	result := ""
-	err := walkRootNoFollowLinks(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			if p != root && skip[strings.ToLower(d.Name())] {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		if strings.EqualFold(d.Name(), name) {
-			result = p
-			return fs.SkipAll
-		}
-		return nil
-	})
+	walkRoot, err := resolveWalkRoot(root)
 	if err != nil {
 		return "", err
 	}
-	return result, nil
+	match, err := findManifestInDir(walkRoot, name, skip)
+	if err != nil || match == "" || walkRoot == root {
+		return match, err
+	}
+	rel, err := filepath.Rel(walkRoot, match)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(root, rel), nil
+}
+
+// ReadDir orders entries by name. Visiting each in that order preserves the
+// first match and error order while only building paths for directories and
+// matching files.
+func findManifestInDir(dir, name string, skip map[string]bool) (string, error) {
+	entries, err := localReadDir(dir)
+	if err != nil {
+		return "", err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			if entry.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0 || skip[strings.ToLower(entry.Name())] {
+				continue
+			}
+			match, err := findManifestInDir(filepath.Join(dir, entry.Name()), name, skip)
+			if err != nil || match != "" {
+				return match, err
+			}
+		} else if strings.EqualFold(entry.Name(), name) {
+			return filepath.Join(dir, entry.Name()), nil
+		}
+	}
+	return "", nil
 }
 
 // --- Version comparison (ported from Scoop's lib/versions.ps1) ---
@@ -589,7 +739,56 @@ var letterRunRe = regexp.MustCompile(`[a-zA-Z]+`)
 // versions are equal, 1 when difference is newer than reference and -1 when
 // difference is older.
 func CompareVersions(reference, difference string, updateNightly bool) int {
+	if reference == difference {
+		return 0
+	}
+	if isSimpleNumericVersion(reference) && isSimpleNumericVersion(difference) {
+		return compareNumericVersions(reference, difference)
+	}
 	return compareVersions(reference, difference, "-", updateNightly)
+}
+
+// Restrict the fast path to nonempty decimal components that fit in int64.
+// The general comparison handles suffixes, empty components, and overflow.
+func isSimpleNumericVersion(version string) bool {
+	digits := 0
+	for i := range len(version) {
+		switch c := version[i]; {
+		case c >= '0' && c <= '9':
+			digits++
+			if digits > 18 {
+				return false
+			}
+		case c == '.' && digits > 0:
+			digits = 0
+		default:
+			return false
+		}
+	}
+	return digits > 0
+}
+
+func compareNumericVersions(reference, difference string) int {
+	for {
+		refPart, refRest, refMore := strings.Cut(reference, ".")
+		diffPart, diffRest, diffMore := strings.Cut(difference, ".")
+		ref, _ := strconv.ParseInt(refPart, 10, 64)
+		diff, _ := strconv.ParseInt(diffPart, 10, 64)
+		if order := cmp.Compare(diff, ref); order != 0 {
+			return order
+		}
+		if !refMore || !diffMore {
+			switch {
+			case diffMore:
+				return 1
+			case refMore:
+				return -1
+			default:
+				return 0
+			}
+		}
+		reference, difference = refRest, diffRest
+	}
 }
 
 func compareVersions(reference, difference, delim string, updateNightly bool) int {

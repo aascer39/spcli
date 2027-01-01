@@ -70,7 +70,7 @@ func runFakeTool() {
 // installFakeTools copies the current test binary onto PATH as scoop and git.
 // When invoked, the copies log their argv and exit with the configured code,
 // giving tests a stand-in process that never touches real Scoop or git.
-func installFakeTools(t *testing.T) string {
+func installFakeTools(t testing.TB) string {
 	t.Helper()
 	exe, err := os.Executable()
 	if err != nil {
@@ -175,7 +175,7 @@ func setupCLIEnv(t *testing.T, root string) string {
 	return cfgPath
 }
 
-func writeCLIFile(t *testing.T, path, content string) {
+func writeCLIFile(t testing.TB, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)

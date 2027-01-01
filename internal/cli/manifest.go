@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -50,19 +49,6 @@ func runCheckver(app string) error {
 	}
 	args = append(args, "-Update")
 	return st.runner.StreamDir(st.repo.Dir, "pwsh", args...)
-}
-
-func validateManifest(data []byte, name string) (errs, warns []string) {
-	errs, warns = manifest.Validate(data)
-	if len(errs) > 0 {
-		return errs, warns
-	}
-	if schemaPath := st.sc.SchemaPath(); schemaPath != "" {
-		if ran, serrs := manifest.SchemaValidate(data, schemaPath); ran && len(serrs) > 0 {
-			errs = append(errs, serrs...)
-		}
-	}
-	return errs, warns
 }
 
 func fetchURL(raw string) ([]byte, error) {
@@ -242,7 +228,8 @@ func newManifestAddCmd() *cobra.Command {
 			}
 
 			terminal().Step("校验清单 %s...", defaultName)
-			if errs, warns := validateManifest(data, defaultName); len(errs) > 0 {
+			validate := manifest.NewValidator(st.sc.SchemaPath)
+			if errs, warns := validate(data); len(errs) > 0 {
 				rollback()
 				for _, e := range errs {
 					fmt.Fprintf(os.Stderr, "  %s %s\n", ui.Red(st.color, "✗"), e)
@@ -265,7 +252,7 @@ func newManifestAddCmd() *cobra.Command {
 				rollback()
 				return fail(5, err)
 			}
-			if errs, _ := validateManifest(updated, defaultName); len(errs) > 0 {
+			if errs, _ := validate(updated); len(errs) > 0 {
 				rollback()
 				for _, e := range errs {
 					fmt.Fprintf(os.Stderr, "  %s %s\n", ui.Red(st.color, "✗"), e)
@@ -416,50 +403,67 @@ func newManifestUpdateCmd() *cobra.Command {
 
 func newManifestValidateCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:   "validate [app...]",
+		Use:   "validate [app|app.json...]",
 		Short: "校验仓库内清单（结构 + Scoop schema）",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if !st.repo.Exists() {
 				return fail(5, fmt.Errorf("本地仓库不存在: %s", st.repo.Dir))
 			}
 			bucketDir := filepath.Join(st.repo.Dir, "bucket")
-			names := args
-			if len(names) == 0 {
+			type validationTarget struct {
+				name, filename string
+			}
+			var targets []validationTarget
+			for _, arg := range args {
+				ext := filepath.Ext(arg)
+				if strings.EqualFold(ext, ".json") {
+					targets = append(targets, validationTarget{name: strings.TrimSuffix(arg, ext), filename: arg})
+				} else {
+					targets = append(targets, validationTarget{name: arg, filename: arg + ".json"})
+				}
+			}
+			if len(args) == 0 {
 				entries, err := os.ReadDir(bucketDir)
 				if err != nil {
 					return fail(5, err)
 				}
 				for _, e := range entries {
-					if !e.IsDir() && strings.HasSuffix(e.Name(), ".json") {
-						names = append(names, strings.TrimSuffix(e.Name(), ".json"))
+					ext := filepath.Ext(e.Name())
+					if !e.IsDir() && strings.EqualFold(ext, ".json") {
+						targets = append(targets, validationTarget{name: strings.TrimSuffix(e.Name(), ext), filename: e.Name()})
 					}
 				}
-				slices.Sort(names)
+				slices.SortStableFunc(targets, func(a, b validationTarget) int {
+					return strings.Compare(a.name, b.name)
+				})
 			}
-			if len(names) == 0 {
+			if len(targets) == 0 {
 				terminal().Empty("没有可校验的清单")
 				return nil
 			}
 
+			paths := make([]string, len(targets))
+			for i, target := range targets {
+				paths[i] = filepath.Join(bucketDir, target.filename)
+			}
+			results := manifest.ValidateFiles(paths, st.sc.SchemaPath)
 			failed := 0
-			for _, n := range names {
-				path := filepath.Join(bucketDir, n+".json")
-				data, err := os.ReadFile(path)
-				if err != nil {
+			for i, result := range results {
+				n := targets[i].name
+				if result.ReadError != nil {
 					failed++
-					fmt.Printf("%s %s: 读取失败: %v\n", ui.Red(st.color, "✗"), n, err)
+					fmt.Printf("%s %s: 读取失败: %v\n", ui.Red(st.color, "✗"), n, result.ReadError)
 					continue
 				}
-				errs, warns := validateManifest(data, n)
-				if len(errs) > 0 {
+				if len(result.Errors) > 0 {
 					failed++
 					fmt.Printf("%s %s\n", ui.Red(st.color, "✗"), n)
-					for _, e := range errs {
+					for _, e := range result.Errors {
 						fmt.Printf("    - %s\n", e)
 					}
 				} else {
 					fmt.Printf("%s %s\n", ui.Green(st.color, "✓"), n)
-					for _, w := range warns {
+					for _, w := range result.Warnings {
 						fmt.Printf("    %s %s\n", ui.Yellow(st.color, "!"), w)
 					}
 				}
@@ -467,7 +471,7 @@ func newManifestValidateCmd() *cobra.Command {
 			if failed > 0 {
 				return fail(4, fmt.Errorf("%d 个清单校验失败", failed))
 			}
-			terminal().Success("全部通过（%d 个清单）", len(names))
+			terminal().Success("全部通过（%d 个清单）", len(targets))
 			return nil
 		},
 	}
@@ -482,25 +486,10 @@ func newManifestListCmd() *cobra.Command {
 			if !st.repo.Exists() {
 				return fail(5, fmt.Errorf("本地仓库不存在: %s", st.repo.Dir))
 			}
-			bucketDir := filepath.Join(st.repo.Dir, "bucket")
-			entries, err := os.ReadDir(bucketDir)
+			metas, err := manifest.ListMeta(filepath.Join(st.repo.Dir, "bucket"))
 			if err != nil {
 				return fail(5, err)
 			}
-			var metas []manifest.Meta
-			for _, e := range entries {
-				if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
-					continue
-				}
-				name := strings.TrimSuffix(e.Name(), ".json")
-				meta, err := manifest.ReadMeta(filepath.Join(bucketDir, e.Name()))
-				if err != nil {
-					continue
-				}
-				meta.Name = name
-				metas = append(metas, meta)
-			}
-			slices.SortFunc(metas, func(a, b manifest.Meta) int { return cmp.Compare(a.Name, b.Name) })
 
 			if showUpstream {
 				tracked, err := upstream.LoadAll(st.repo.Dir)

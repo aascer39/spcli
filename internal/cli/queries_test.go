@@ -204,6 +204,28 @@ func TestStatusOfficialForwardingAndUnsupportedFlags(t *testing.T) {
 	}
 }
 
+func TestSourceNoJunctionListAndDryRun(t *testing.T) {
+	root := t.TempDir()
+	cfg := setupCLIEnv(t, root)
+	writeCLIFile(t, filepath.Join(root, "config.json"), `{"no_junction":true}`)
+	writeCLIFile(t, filepath.Join(root, "apps", "tool", "1.0", "install.json"),
+		"\xef\xbb\xbf"+`{"bucket":"main"}`)
+	writeCLIFile(t, filepath.Join(root, "buckets", "extras", "bucket", "tool.json"), `{"version":"2.0"}`)
+
+	stdout, stderr, code := runCLI(t, "--config", cfg, "source", "--json")
+	var rows []struct{ App, Bucket string }
+	if err := json.Unmarshal([]byte(stdout), &rows); err != nil || code != 0 || stderr != "" ||
+		len(rows) != 1 || rows[0].App != "tool" || rows[0].Bucket != "main" {
+		t.Fatalf("source list = %q, stderr=%q, code=%d, err=%v", stdout, stderr, code, err)
+	}
+	stdout, stderr, code = runCLI(t, "--config", cfg, "source", "--all", "extras", "--dry-run", "--json")
+	var plan struct{ Plans []sourceAllPlan }
+	if err := json.Unmarshal([]byte(stdout), &plan); err != nil || code != 0 || stderr != "" ||
+		len(plan.Plans) != 1 || plan.Plans[0].App != "tool" || plan.Plans[0].From != "main" || plan.Plans[0].To != "extras" {
+		t.Fatalf("source dry run = %q, stderr=%q, code=%d, err=%v", stdout, stderr, code, err)
+	}
+}
+
 func TestListNativeJSONQueryAndOutdated(t *testing.T) {
 	root := t.TempDir()
 	cfg := setupCLIEnv(t, root)

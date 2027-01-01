@@ -216,6 +216,16 @@ func TestInfoManifestOnlyMultipleBucketsAndExplicitBucket(t *testing.T) {
 	writeFile(t, filepath.Join(root, "buckets", "alpha", "bucket", "nested", "foo.json"),
 		`{"version":"1.0","description":"from alpha"}`)
 
+	var rootStats atomic.Int64
+	originalStat := localStat
+	t.Cleanup(func() { localStat = originalStat })
+	localStat = func(path string) (os.FileInfo, error) {
+		if path == filepath.Join(root, "buckets", "alpha") || path == filepath.Join(root, "buckets", "beta") {
+			rootStats.Add(1)
+		}
+		return originalStat(path)
+	}
+
 	s := &Scoop{Root: root}
 	res := s.Info("foo")
 	if res.Installed || res.InstallUnknown || res.ManifestStatus != "ok" {
@@ -232,6 +242,44 @@ func TestInfoManifestOnlyMultipleBucketsAndExplicitBucket(t *testing.T) {
 	if explicit.ManifestStatus != "ok" || explicit.ManifestSource != "beta" ||
 		explicit.ManifestVersion != "2.0" || len(explicit.Candidates) != 0 {
 		t.Errorf("explicit bucket info = %+v", explicit)
+	}
+	if got := rootStats.Load(); got != 0 {
+		t.Errorf("stat calls on modern bucket roots = %d, want 0", got)
+	}
+}
+
+func BenchmarkInfoAcrossBuckets(b *testing.B) {
+	root := b.TempDir()
+	b.Setenv("SCOOP_GLOBAL", filepath.Join(root, "global"))
+	b.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "xdg"))
+	for i := range 8 {
+		dir := filepath.Join(root, "buckets", fmt.Sprintf("bucket-%02d", i), "bucket")
+		writeFile(b, filepath.Join(dir, "app.json"), `{"version":"1.0"}`)
+	}
+	s := &Scoop{Root: root}
+	b.ReportAllocs()
+	for b.Loop() {
+		if got := s.Info("app"); got.ManifestStatus != "ok" || len(got.Candidates) != 8 {
+			b.Fatalf("unexpected info: %+v", got)
+		}
+	}
+}
+
+func BenchmarkInfoNestedManifest(b *testing.B) {
+	root := b.TempDir()
+	b.Setenv("SCOOP_GLOBAL", filepath.Join(root, "global"))
+	b.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "xdg"))
+	dir := filepath.Join(root, "buckets", "main", "bucket")
+	for i := range 500 {
+		writeFile(b, filepath.Join(dir, fmt.Sprintf("app%04d.json", i)), `{"version":"1.0"}`)
+	}
+	writeFile(b, filepath.Join(dir, "nested", "target.json"), `{"version":"2.0"}`)
+	s := &Scoop{Root: root}
+	b.ReportAllocs()
+	for b.Loop() {
+		if got := s.Info("main/target"); got.ManifestStatus != "ok" || got.ManifestVersion != "2.0" {
+			b.Fatalf("unexpected info: %+v", got)
+		}
 	}
 }
 
